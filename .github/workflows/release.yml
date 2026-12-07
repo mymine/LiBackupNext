@@ -1,12 +1,9 @@
 name: Build & Release
 
-# 打 tag 自动发包：v1.2.3 和 1.2.3，也可以手动指定版本号
+# 打 tag 自动发包：1.2.3，也可以手动指定版本号
 on:
   push:
     tags:
-      # v 开头的（v1.2.3）
-      - "v[0-9]*"
-      # 纯版本号（1.2.3）
       - "[0-9]*"
   workflow_dispatch:
     inputs:
@@ -101,13 +98,13 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             VERSION="${{ github.event.inputs.version }}"
           else
-            # tag 触发：v1.2.3 和 1.2.3 都支持，去掉可能的前缀 v
+            # tag 触发：GITHUB_REF_NAME 就是版本号（触发规则已限定不带 v）
             VERSION="${GITHUB_REF_NAME#v}"
           fi
 
           # 匹配 1.2.3 这样的版本号
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::版本号「$VERSION」不合法，应为 1.2.3 或 v1.2.3"
+            echo "::error::版本号「$VERSION」不合法，应为 1.2.3"
             exit 1
           fi
 
@@ -246,8 +243,7 @@ jobs:
       - name: 创建 Release
         uses: softprops/action-gh-release@v2
         with:
-          # 手动触发时用计算出来的版本号建 tag，tag 触发时用原 tag
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', steps.ver.outputs.version) || github.ref_name }}
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && steps.ver.outputs.version || github.ref_name }}
           name: LiBackupNext v${{ steps.ver.outputs.version }}
           body_path: release-body.md
           files: |
