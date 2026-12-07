@@ -21,6 +21,7 @@ import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.ViewPrefs
 import com.cc.libackupnext.service.blocklist.Blocklist
+import com.cc.libackupnext.service.browse.LocalVolumes
 import com.cc.libackupnext.service.tags.AppTags
 import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.service.gateway.DeviceGateway
@@ -275,11 +276,11 @@ class MainViewModel(
     // ==================== 目录存在性 ====================
 
     /**
-     * 别的用户空间里的目录存在性：物理路径 -> 是否存在。
+     * 普通进程判不准的目录存在性：物理路径 -> 是否存在。
      *
-     * 主进程只看得见自己用户的空间，别的用户的目录只能由 root 判
-     * （[DeviceGateway.existingDirs]）。表里没有 = 还没探到，[dirExists] 按「存在」处理 ——
-     * 灰是「确认没了」的强信号，不能因为一次没探到就把整页行刷成灰的。
+     * 主进程只看得见卷（自己用户的空间、SD 卡）里的目录，别的用户的空间和根目录下的
+     * 系统目录只能由 root 判（[DeviceGateway.existingDirs]）。表里没有 = 还没探到，
+     * [dirExists] 按「存在」处理 —— 灰是「确认没了」的强信号，不能因为一次没探到就把整页行刷成灰的。
      */
     private val _dirExistsMap = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     val dirExistsMap: StateFlow<Map<String, Boolean>> = _dirExistsMap.asStateFlow()
@@ -287,33 +288,43 @@ class MainViewModel(
     /**
      * 这个目录现在还在不在。传可见路径（`/storage/emulated/<n>/…`）或 SD 卡路径。
      *
-     * 自己用户的空间和 SD 卡普通进程同步就能判准，不用等 IPC；别的用户才查缓存。
+     * 自己用户的空间和 SD 卡普通进程同步就能判准，不用等 IPC；别的用户、以及
+     * 根目录下的系统目录才查 root 探到的缓存。
      */
     fun dirExists(path: String): Boolean {
         val owner = MediaPath.userOf(path)
-        if (owner == null || owner == MediaPath.PRIMARY_USER_ID) return File(path).isDirectory
+        if (owner == null || owner == MediaPath.PRIMARY_USER_ID) {
+            // 根目录下的 /data、/system …：普通进程读不到，File.isDirectory 一律 false，
+            // 只能按 root 的结论算；还没探到就按「存在」处理
+            if (LocalVolumes.needsRootStat(path)) return _dirExistsMap.value[path] ?: true
+            return File(path).isDirectory
+        }
         return _dirExistsMap.value[MediaPath.physical(path)] ?: true
     }
 
     /**
      * 探一批目录（传可见路径）。
      *
-     * 只问别的用户空间的路径，同一个路径重复调用无副作用 —— 界面按「候选路径集合」
-     * 触发即可，不用自己记探过哪些。
+     * 只问普通进程看不准的路径：别的用户的空间、根目录下的系统目录；
+     * 同一个路径重复调用无副作用 —— 界面按「候选路径集合」触发即可。
      */
     fun probeDirs(paths: Collection<String>) {
-        val foreign = paths
+        val probes = paths
+            .filter { path ->
+                val owner = MediaPath.userOf(path)
+                if (owner != null) owner != MediaPath.PRIMARY_USER_ID
+                else LocalVolumes.needsRootStat(path)
+            }
             .map { MediaPath.physical(it) }
-            .filter { path -> MediaPath.userOf(path)?.let { it != MediaPath.PRIMARY_USER_ID } == true }
             .distinct()
-        if (foreign.isEmpty()) return
+        if (probes.isEmpty()) return
 
         viewModelScope.launch {
-            device.existingDirs(foreign)
+            device.existingDirs(probes)
                 .onSuccess { existing ->
                     // 合并而不是整体替换：详情页和列表页可能各探一批，谁也覆盖不了谁
                     _dirExistsMap.update { current ->
-                        current + foreign.associateWith { it in existing }
+                        current + probes.associateWith { it in existing }
                     }
                 }
                 .onFailure { AppLog.w(TAG, "探测目录存在性失败", it) }

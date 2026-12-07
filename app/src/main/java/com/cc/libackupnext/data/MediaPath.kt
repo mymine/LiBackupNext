@@ -62,6 +62,19 @@ object MediaPath {
         } ?: path
 
     /**
+     * 路径是否落在「卷」里：模拟卷、SD 卡、`/mnt` 下的共享挂载。
+     *
+     * 卷外就是根目录下的系统目录（`/data/local/tmp`、`/system/…`）：
+     * 主进程读不到、MediaProvider 不认识，恢复后也不该按 media_rw 的语义改归属。
+     * 这些「不是卷」的路径现在也能作为备份目标，判据只留这一份，别处别再手写前缀。
+     */
+    fun isInVolume(path: String): Boolean =
+        userOf(path) != null ||
+                path.startsWith("/storage/") ||
+                path.startsWith("/mnt/") ||
+                path.startsWith("/sdcard/")
+
+    /**
      * 备份身份：查仓库 / 查备份概况时用的 key。
      *
      * 值和 [normalize] 一样，单独起名是因为语义不同 —— 它不是「配置怎么存」，

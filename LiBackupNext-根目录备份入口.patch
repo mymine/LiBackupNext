@@ -1,0 +1,556 @@
+diff --git a/README.md b/README.md
+index 031251c..c52284d 100644
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,7 @@
+ **备份内容**
+ 
+ - **应用**：apk（含 Split APK）、obb、`user` / `user_de` 数据、外部存储的 `Android/data`，以及已授予的运行时权限
+-- **文件夹**：自定目录，跳过 `.thumbnails` 与 `.trashed*`；恢复时覆盖同名文件、保留新增文件
++- **文件夹**：自定目录，内部存储 / SD 卡之外的「根目录」也能进（可备份 `/data`、`/system` 等系统目录下的文件夹），跳过 `.thumbnails` 与 `.trashed*`；恢复时覆盖同名文件、保留新增文件
+ - **系统数据**：已保存的 Wi-Fi（含密码）、联系人、通话记录，导出成 JSON 进仓库
+ - **图标快照**：一个包只存一份，应用卸载后列表里仍能显示图标
+ 
+diff --git a/app/src/main/java/com/cc/libackupnext/data/LocalVolume.kt b/app/src/main/java/com/cc/libackupnext/data/LocalVolume.kt
+index 64e439a..bd10bca 100644
+--- a/app/src/main/java/com/cc/libackupnext/data/LocalVolume.kt
++++ b/app/src/main/java/com/cc/libackupnext/data/LocalVolume.kt
+@@ -1,7 +1,7 @@
+ package com.cc.libackupnext.data
+ 
+ /**
+- * 本地文件夹选择器第一屏的一个入口：内部存储 / 根目录 / SD卡 / 外置存储。
++ * 本地文件夹选择器第一屏的一个入口：根目录 / 内部存储 / SD卡 / 外置存储。
+  *
+  * 只放展示用的纯数据。卷的枚举、分类、排序、以及 allowRoot 时插入「根目录」
+  * 都由业务层完成，UI 只按列表渲染，不自己拼路径或判断卷类型。
+diff --git a/app/src/main/java/com/cc/libackupnext/data/MediaPath.kt b/app/src/main/java/com/cc/libackupnext/data/MediaPath.kt
+index 375cb55..46571bb 100644
+--- a/app/src/main/java/com/cc/libackupnext/data/MediaPath.kt
++++ b/app/src/main/java/com/cc/libackupnext/data/MediaPath.kt
+@@ -61,6 +61,19 @@ object MediaPath {
+             "/data/media/${it.groupValues[1]}${it.groupValues[2].trimEnd('/')}"
+         } ?: path
+ 
++    /**
++     * 路径是否落在「卷」里：模拟卷、SD 卡、`/mnt` 下的共享挂载。
++     *
++     * 卷外就是根目录下的系统目录（`/data/local/tmp`、`/system/…`）：
++     * 主进程读不到、MediaProvider 不认识，恢复后也不该按 media_rw 的语义改归属。
++     * 这些「不是卷」的路径现在也能作为备份目标，判据只留这一份，别处别再手写前缀。
++     */
++    fun isInVolume(path: String): Boolean =
++        userOf(path) != null ||
++                path.startsWith("/storage/") ||
++                path.startsWith("/mnt/") ||
++                path.startsWith("/sdcard/")
++
+     /**
+      * 备份身份：查仓库 / 查备份概况时用的 key。
+      *
+diff --git a/app/src/main/java/com/cc/libackupnext/data/target/TargetSpec.kt b/app/src/main/java/com/cc/libackupnext/data/target/TargetSpec.kt
+index 0f0983b..33f21a7 100644
+--- a/app/src/main/java/com/cc/libackupnext/data/target/TargetSpec.kt
++++ b/app/src/main/java/com/cc/libackupnext/data/target/TargetSpec.kt
+@@ -1,6 +1,7 @@
+ package com.cc.libackupnext.data.target
+ 
+ import com.cc.libackupnext.data.BackupTarget
++import com.cc.libackupnext.data.MediaPath
+ import com.cc.libackupnext.data.SnapshotKind
+ import com.cc.libackupnext.data.AppInfo
+ 
+@@ -100,10 +101,18 @@ object TargetSpecs {
+             iconKey = "folder",
+             viewKind = TargetViewKind.DIR,
+             helpLines = listOf(
++                "位置：内部存储 / SD 卡之外，也能进「根目录」选系统目录下的文件夹",
+                 "备份：跳过.thumbnails 文件夹及.trashed 开头的文件/文件夹",
+                 "恢复：覆盖同名文件，保留新增文件"
+             ),
+-            actions = { listOf(ItemAction.OPEN_DIR, ItemAction.DELETE_DIR) },
++            actions = { app ->
++                buildList {
++                    add(ItemAction.OPEN_DIR)
++                    // 根目录下的系统目录不给「删除文件夹」：rm -rf 落在 /system、/data 里
++                    // 会直接弄坏系统，备份 / 恢复已经够用了
++                    if (MediaPath.isInVolume(app.packageName)) add(ItemAction.DELETE_DIR)
++                }
++            },
+             // 「已移除备份目标」才划线；磁盘存在性由界面的 exists 注入判（要按当前用户算，
+             // 这里拿不到），见 TargetListing.dirRows
+             isMissing = { app -> app.onlyInBackup }
+diff --git a/app/src/main/java/com/cc/libackupnext/service/browse/LocalVolumes.kt b/app/src/main/java/com/cc/libackupnext/service/browse/LocalVolumes.kt
+index 9521400..564a7d9 100644
+--- a/app/src/main/java/com/cc/libackupnext/service/browse/LocalVolumes.kt
++++ b/app/src/main/java/com/cc/libackupnext/service/browse/LocalVolumes.kt
+@@ -4,6 +4,7 @@ import android.os.Environment
+ import android.os.storage.StorageManager
+ import com.cc.libackupnext.App
+ import com.cc.libackupnext.data.LocalVolume
++import com.cc.libackupnext.data.MediaPath
+ import com.cc.libackupnext.data.PathSegment
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.withContext
+@@ -37,8 +38,8 @@ object LocalVolumes {
+     private const val MMC_MAJOR = 179
+ 
+     /**
+-     * 第一屏入口：主卷是「内部存储」，SD 卡叫「SD卡」、其余已挂载的卷叫「外置存储」，
+-     * /mnt 下的共享挂载按挂载表补到最后，allowRoot 时在内部存储之后补「根目录」("/")。
++     * 第一屏入口：allowRoot 时「根目录」("/") 排在最前，其后是主卷「内部存储」，
++     * SD 卡叫「SD卡」、其余已挂载的卷叫「外置存储」，/mnt 下的共享挂载按挂载表补到最后。
+      * 未挂载或拿不到目录的卷跳过。
+      *
+      * @param internalRoot 覆盖「内部存储」的落点。看别的用户的空间时传
+@@ -157,13 +158,17 @@ object LocalVolumes {
+                     .thenBy { it.first.path }
+             )
+         val volumes = system.map { it.first }.toMutableList()
+-        // 内部存储固定在第一行：order 0 排最前，系统没报主卷就在最前补一个，
+-        // 保证第一屏永远能进内部存储
+-        if (system.none { it.second == VolumeKind.INTERNAL }) {
++        // 内部存储是卷表里的第一项（order 0）；系统没报主卷就在最前补一个，保证第一屏永远能进内部存储。
++        // 后面的「根目录」插在它上面，所以这里先记下它的下标，换落点时不能按 0 算。
++        var internalIndex = system.indexOfFirst { it.second == VolumeKind.INTERNAL }
++        if (internalIndex < 0) {
+             volumes.add(0, LocalVolume(localBrowseRoot, VolumeKind.INTERNAL.label))
++            internalIndex = 0
+         }
+         if (allowRoot) {
+-            volumes.add(1, LocalVolume("/", "根目录"))
++            // 「根目录」比任何卷都更靠外一层，排在内部存储上面
++            volumes.add(0, LocalVolume("/", "根目录"))
++            internalIndex += 1
+         }
+         if (includeShares) {
+             discoverShares(volumes.map { it.path })
+@@ -174,25 +179,25 @@ object LocalVolumes {
+         return if (internalRoot == null) {
+             volumes
+         } else {
+-            listOf(volumes[0].copy(path = internalRoot)) + volumes.drop(1)
++            volumes.toMutableList().also {
++                it[internalIndex] = it[internalIndex].copy(path = internalRoot)
++            }
+         }
+     }
+ 
+     /**
+      * 把本地绝对路径拆成可点的面包屑，每段自带要跳转的绝对目录，UI 只负责渲染。
+      *
+-     * 显示名一律回查卷表：allowRoot=false 卷根整段换成卷名（内部存储 / 系统描述），
+-     * 只显示卷内相对层级；allowRoot=true 显示完整绝对路径，但某一段正好是卷根时
+-     * 也换成该卷名。点第一段（卷名）回到该卷根目录，回卷列表页走「..」。
++     * 落在某个卷里的路径显示「卷名 + 卷内相对层级」（内部存储 / DCIM，只看卷内层级）；
++     * 卷外的路径（根目录下的系统目录，例如 /data/local/tmp）从「根目录」开始显示完整路径。
++     * 点第一段（卷名 / 根目录）回到该卷根或文件系统根，回卷列表页走「..」。
+      */
+-    fun pathSegments(path: String, allowRoot: Boolean): List<PathSegment> {
++    fun pathSegments(path: String): List<PathSegment> {
+         val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
+         val volumes = read(false, true).filter { it.path != "/" }
+-        val matched = if (allowRoot) null else {
+-            volumes
+-                .filter { path == it.path || path.startsWith("${it.path.trimEnd('/')}/") }
+-                .maxByOrNull { it.path.length }
+-        }
++        val matched = volumes
++            .filter { path == it.path || path.startsWith("${it.path.trimEnd('/')}/") }
++            .maxByOrNull { it.path.length }
+         return buildList {
+             if (matched != null) {
+                 add(PathSegment(matched.label, matched.path))
+@@ -217,4 +222,13 @@ object LocalVolumes {
+             }
+         }
+     }
++
++    /**
++     * 这个路径的存在性只能问 root。
++     *
++     * 普通应用进程只看得到卷（内部存储 / SD 卡 / 共享挂载）里的目录；根目录下的
++     * /data、/system 这些系统目录它读不到，`File.isDirectory` 一律 false ——
++     * 拿它判「目录还在不在」会把刚加进来的目标立刻当成已删除。
++     */
++    fun needsRootStat(path: String): Boolean = !MediaPath.isInVolume(path)
+ }
+diff --git a/app/src/main/java/com/cc/libackupnext/service/media/MediaRescan.kt b/app/src/main/java/com/cc/libackupnext/service/media/MediaRescan.kt
+index bfd688f..b35ce96 100644
+--- a/app/src/main/java/com/cc/libackupnext/service/media/MediaRescan.kt
++++ b/app/src/main/java/com/cc/libackupnext/service/media/MediaRescan.kt
+@@ -51,7 +51,7 @@ interface MediaFileLister {
+  * @param total 找到的媒体文件总数
+  * @param truncated 超过 [AndroidMediaRescanner.MAX_FILES] 上限，后面的没扫
+  * @param timedOut 超出总时间预算，提前收手
+- * @param skipped 目标目录不在当前用户空间，根本没扫
++ * @param skipped 目标目录不在可索引的卷里（别的用户空间 / 根目录下的系统目录），根本没扫
+  */
+ data class RescanResult(
+     val indexed: Int,
+@@ -64,7 +64,7 @@ data class RescanResult(
+     /** 给用户看的一句话，挂在进度窗口的这一步下面。 */
+     val text: String
+         get() = when {
+-            skipped -> "目录不在当前用户空间，跳过索引重建"
++            skipped -> "目录不在可索引的卷里（别的用户空间 / 系统目录），跳过索引重建"
+             timedOut -> "相册索引未完全更新（已处理 $indexed / $total 个文件）"
+             truncated -> "已更新相册索引（$indexed 个文件，目录文件过多，只处理了前 $total 个）"
+             // 找到文件但一个都没登记上，和「本来就没有媒体文件」是两回事，
+@@ -85,6 +85,12 @@ internal class AndroidMediaRescanner(
+         dir: String,
+         onProgress: ((processed: Int, total: Int) -> Unit)?
+     ): RescanResult = withContext(Dispatchers.IO) {
++        // 卷外（根目录下的系统目录，例如 /data/local/tmp）MediaProvider 不认识：
++        // 恢复照样成功，但这些文件进不了相册索引，扫一遍只是白跑
++        if (!MediaPath.isInVolume(dir)) {
++            return@withContext RescanResult(0, 0, false, false, skipped = true)
++        }
++
+         // 跨用户的目录（分身 / 工作资料）主进程看不到：MANAGE_EXTERNAL_STORAGE 只覆盖
+         // 自己那个用户空间。这种目录只能靠那个用户里的 MediaProvider 自己扫。
+         // SD 卡这类不归属用户的路径（userOf 返回 null）不受影响。
+diff --git a/app/src/main/java/com/cc/libackupnext/service/root/AppState.kt b/app/src/main/java/com/cc/libackupnext/service/root/AppState.kt
+index 880e7a5..932132f 100644
+--- a/app/src/main/java/com/cc/libackupnext/service/root/AppState.kt
++++ b/app/src/main/java/com/cc/libackupnext/service/root/AppState.kt
+@@ -13,6 +13,7 @@ import android.os.UserHandle
+ import android.util.Log
+ import com.cc.libackupnext.util.AppLog
+ import com.android.internal.app.IAppOpsService
++import com.cc.libackupnext.data.MediaPath
+ import com.cc.libackupnext.data.json.AppOpsFile
+ import com.cc.libackupnext.data.json.AppStateFile
+ import com.cc.libackupnext.service.json.parseJson
+@@ -335,9 +336,19 @@ internal fun externalStorageOwner(context: Context, path: String): Pair<Int, Int
+     return (uid ?: MEDIA_RW_GID) to MEDIA_RW_GID
+ }
+ 
++/**
++ * 是不是外部存储路径（模拟卷 / SD 卡 / 共享挂载）。
++ *
++ * 只有这里才按 media_rw 的语义修归属、刷 `2770`。根目录下的系统目录（/data/local/tmp、
++ * /system/…）属于别的属主：照搬这套会把它们 chown 成 media_rw，必须原样保留。
++ */
++internal fun isExternalStorage(path: String): Boolean = MediaPath.isInVolume(path)
++
+ /**
+  * 恢复后修正归属和 SELinux 上下文。
+  *
++ * @param uid 属主。传负数表示**不改归属**（[gid] 同一规则）：根目录下的系统目录归谁
++ *   由系统自己定，恢复出来的文件按快照里的属主留着，只修上下文。
+  * @param parentContext 用**父目录**的上下文而不是自己的。
+  *   外部存储（/data/media/0/...）必须传 true —— 那里的文件不该带 MLS 类别，
+  *   带上了就只有「类别相同」的那个应用能访问，别的应用连删除都做不到。
+@@ -372,7 +383,10 @@ internal fun fixupTree(
+     }
+     val script = buildString {
+         append("ctx=\$(ls -Zd \"$ctxSource\" | grep -o 'u:object_r:[^ ]*'); ")
+-        append("chown -R $uid:$gid \"$path\"; ")
++        // 负数 = 这个路径的属主不属于外部存储，别动它
++        if (uid >= 0 && gid >= 0) {
++            append("chown -R $uid:$gid \"$path\"; ")
++        }
+         append(chcon)
+         if (dirMode != null) {
+             append("; find \"$path\" -type d -exec chmod $dirMode {} +")
+diff --git a/app/src/main/java/com/cc/libackupnext/service/root/RusticServer.kt b/app/src/main/java/com/cc/libackupnext/service/root/RusticServer.kt
+index 4fd192f..028290c 100644
+--- a/app/src/main/java/com/cc/libackupnext/service/root/RusticServer.kt
++++ b/app/src/main/java/com/cc/libackupnext/service/root/RusticServer.kt
+@@ -378,10 +378,17 @@ object RusticServer {
+                 byKind[SnapshotKind.DIR]?.let { id ->
+                     emit(SnapshotKind.DIR, "running")
+ 
+-                    // 和备份对称：写到 /data/media/0，而不是 FUSE 的 /sdcard。
++                    // 和备份对称：外部存储写到 /data/media/0，而不是 FUSE 的 /sdcard。
+                     // 归属照系统自己写的来：模拟卷归 MediaProvider、SD 卡归 media_rw，属组一律 media_rw。
++                    // 根目录下的系统目录（/data/local/tmp、/system/…）不归 media_rw：属主留空（-1）
++                    // 不动，权限也保留快照里的，只把 SELinux 上下文对齐到父目录。
+                     val target = File(MediaPath.physical(packageName))
+-                    val (uid, gid) = externalStorageOwner(context, target.absolutePath)
++                    val external = isExternalStorage(target.absolutePath)
++                    val (uid, gid) = if (external) {
++                        externalStorageOwner(context, target.absolutePath)
++                    } else {
++                        -1 to -1
++                    }
+                     val error = restoreSupport.restoreTree(
+                         snapshotId = id,
+                         target = target,
+@@ -390,7 +397,7 @@ object RusticServer {
+                         uid = uid,
+                         gid = gid,
+                         parentContext = true,
+-                        dirMode = "2770"
++                        dirMode = if (external) "2770" else null
+                     )
+                     if (error != null) {
+                         emit(SnapshotKind.DIR, "failed")
+diff --git a/app/src/main/java/com/cc/libackupnext/ui/MainViewModel.kt b/app/src/main/java/com/cc/libackupnext/ui/MainViewModel.kt
+index 4cd467a..75a4bcb 100644
+--- a/app/src/main/java/com/cc/libackupnext/ui/MainViewModel.kt
++++ b/app/src/main/java/com/cc/libackupnext/ui/MainViewModel.kt
+@@ -21,6 +21,7 @@ import com.cc.libackupnext.data.prefs.PendingBatchStore
+ import com.cc.libackupnext.data.prefs.RepoDisplay
+ import com.cc.libackupnext.data.prefs.ViewPrefs
+ import com.cc.libackupnext.service.blocklist.Blocklist
++import com.cc.libackupnext.service.browse.LocalVolumes
+ import com.cc.libackupnext.service.tags.AppTags
+ import com.cc.libackupnext.service.gateway.BackendErrors
+ import com.cc.libackupnext.service.gateway.DeviceGateway
+@@ -275,11 +276,11 @@ class MainViewModel(
+     // ==================== 目录存在性 ====================
+ 
+     /**
+-     * 别的用户空间里的目录存在性：物理路径 -> 是否存在。
++     * 普通进程判不准的目录存在性：物理路径 -> 是否存在。
+      *
+-     * 主进程只看得见自己用户的空间，别的用户的目录只能由 root 判
+-     * （[DeviceGateway.existingDirs]）。表里没有 = 还没探到，[dirExists] 按「存在」处理 ——
+-     * 灰是「确认没了」的强信号，不能因为一次没探到就把整页行刷成灰的。
++     * 主进程只看得见卷（自己用户的空间、SD 卡）里的目录，别的用户的空间和根目录下的
++     * 系统目录只能由 root 判（[DeviceGateway.existingDirs]）。表里没有 = 还没探到，
++     * [dirExists] 按「存在」处理 —— 灰是「确认没了」的强信号，不能因为一次没探到就把整页行刷成灰的。
+      */
+     private val _dirExistsMap = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+     val dirExistsMap: StateFlow<Map<String, Boolean>> = _dirExistsMap.asStateFlow()
+@@ -287,33 +288,43 @@ class MainViewModel(
+     /**
+      * 这个目录现在还在不在。传可见路径（`/storage/emulated/<n>/…`）或 SD 卡路径。
+      *
+-     * 自己用户的空间和 SD 卡普通进程同步就能判准，不用等 IPC；别的用户才查缓存。
++     * 自己用户的空间和 SD 卡普通进程同步就能判准，不用等 IPC；别的用户、以及
++     * 根目录下的系统目录才查 root 探到的缓存。
+      */
+     fun dirExists(path: String): Boolean {
+         val owner = MediaPath.userOf(path)
+-        if (owner == null || owner == MediaPath.PRIMARY_USER_ID) return File(path).isDirectory
++        if (owner == null || owner == MediaPath.PRIMARY_USER_ID) {
++            // 根目录下的 /data、/system …：普通进程读不到，File.isDirectory 一律 false，
++            // 只能按 root 的结论算；还没探到就按「存在」处理
++            if (LocalVolumes.needsRootStat(path)) return _dirExistsMap.value[path] ?: true
++            return File(path).isDirectory
++        }
+         return _dirExistsMap.value[MediaPath.physical(path)] ?: true
+     }
+ 
+     /**
+      * 探一批目录（传可见路径）。
+      *
+-     * 只问别的用户空间的路径，同一个路径重复调用无副作用 —— 界面按「候选路径集合」
+-     * 触发即可，不用自己记探过哪些。
++     * 只问普通进程看不准的路径：别的用户的空间、根目录下的系统目录；
++     * 同一个路径重复调用无副作用 —— 界面按「候选路径集合」触发即可。
+      */
+     fun probeDirs(paths: Collection<String>) {
+-        val foreign = paths
++        val probes = paths
++            .filter { path ->
++                val owner = MediaPath.userOf(path)
++                if (owner != null) owner != MediaPath.PRIMARY_USER_ID
++                else LocalVolumes.needsRootStat(path)
++            }
+             .map { MediaPath.physical(it) }
+-            .filter { path -> MediaPath.userOf(path)?.let { it != MediaPath.PRIMARY_USER_ID } == true }
+             .distinct()
+-        if (foreign.isEmpty()) return
++        if (probes.isEmpty()) return
+ 
+         viewModelScope.launch {
+-            device.existingDirs(foreign)
++            device.existingDirs(probes)
+                 .onSuccess { existing ->
+                     // 合并而不是整体替换：详情页和列表页可能各探一批，谁也覆盖不了谁
+                     _dirExistsMap.update { current ->
+-                        current + foreign.associateWith { it in existing }
++                        current + probes.associateWith { it in existing }
+                     }
+                 }
+                 .onFailure { AppLog.w(TAG, "探测目录存在性失败", it) }
+diff --git a/app/src/main/java/com/cc/libackupnext/ui/dialog/FolderPickerDialog.kt b/app/src/main/java/com/cc/libackupnext/ui/dialog/FolderPickerDialog.kt
+index b2da343..0c2062f 100644
+--- a/app/src/main/java/com/cc/libackupnext/ui/dialog/FolderPickerDialog.kt
++++ b/app/src/main/java/com/cc/libackupnext/ui/dialog/FolderPickerDialog.kt
+@@ -231,8 +231,8 @@ fun FolderPickerDialog(
+      * 但用户看到的应该和主用户一样 —— 第一段是「内部存储」。
+      */
+     fun segmentsOf(path: String): List<PathSegment> {
+-        val root = userRoot ?: return LocalVolumes.pathSegments(path, allowRoot)
+-        if (!isUnder(path, root)) return LocalVolumes.pathSegments(path, allowRoot)
++        val root = userRoot ?: return LocalVolumes.pathSegments(path)
++        if (!isUnder(path, root)) return LocalVolumes.pathSegments(path)
+         return buildList {
+             add(PathSegment("内部存储", root))
+             var current = root
+@@ -403,7 +403,7 @@ fun FolderPickerDialog(
+             label = "FolderPathTransition"
+         ) { path ->
+             // 按本页 path 算，旧页滑出期间不会串成新路径
+-            val segments = remember(path, allowRoot, isLocal, userRoot) {
++            val segments = remember(path, isLocal, userRoot) {
+                 when {
+                     path == VOLUME_PAGE -> emptyList()
+                     isLocal -> segmentsOf(path)
+@@ -622,21 +622,35 @@ fun FolderPickerDialog(
+ 
+             // 悬浮按钮：没有底栏背景、没有分隔线，直接浮在列表上。
+             // 卷列表页还不是一个可选目录，不显示
++            val atFileSystemRoot = isLocal && page.path == "/"
+             if (page.path != VOLUME_PAGE) {
+-                Button(
+-                    onClick = { onPick(visiblePath(page.path)) },
+-                    modifier = Modifier
+-                        .align(Alignment.BottomCenter)
+-                        .fillMaxWidth(0.6f)
+-                        .padding(bottom = 16.dp),
+-                    shape = MaterialTheme.shapes.large,
+-                    colors = ButtonDefaults.buttonColors(
+-                        containerColor = MaterialTheme.colorScheme.primary,
+-                        contentColor = MaterialTheme.colorScheme.onPrimary
+-                    ),
+-                    contentPadding = PaddingValues(vertical = 14.dp)
+-                ) {
+-                    Text("选择此文件夹", style = MaterialTheme.typography.titleMedium)
++                if (atFileSystemRoot) {
++                    // 根目录本身不是能备份的「文件夹」，整盘备份只会把系统塞进仓库
++                    Text(
++                        text = "根目录不能整体作为备份目标，请进入并选择其中的文件夹",
++                        style = MaterialTheme.typography.bodySmall,
++                        color = MaterialTheme.colorScheme.onSurfaceVariant,
++                        modifier = Modifier
++                            .align(Alignment.BottomCenter)
++                            .padding(horizontal = 24.dp)
++                            .padding(bottom = 24.dp)
++                    )
++                } else {
++                    Button(
++                        onClick = { onPick(visiblePath(page.path)) },
++                        modifier = Modifier
++                            .align(Alignment.BottomCenter)
++                            .fillMaxWidth(0.6f)
++                            .padding(bottom = 16.dp),
++                        shape = MaterialTheme.shapes.large,
++                        colors = ButtonDefaults.buttonColors(
++                            containerColor = MaterialTheme.colorScheme.primary,
++                            contentColor = MaterialTheme.colorScheme.onPrimary
++                        ),
++                        contentPadding = PaddingValues(vertical = 14.dp)
++                    ) {
++                        Text("选择此文件夹", style = MaterialTheme.typography.titleMedium)
++                    }
+                 }
+             }
+         }
+diff --git a/app/src/main/java/com/cc/libackupnext/ui/screen/FileListScreen.kt b/app/src/main/java/com/cc/libackupnext/ui/screen/FileListScreen.kt
+index 035eabe..3789434 100644
+--- a/app/src/main/java/com/cc/libackupnext/ui/screen/FileListScreen.kt
++++ b/app/src/main/java/com/cc/libackupnext/ui/screen/FileListScreen.kt
+@@ -37,7 +37,7 @@ fun FileListScreen(
+     listState: LazyListState,
+     onOpen: (AppInfo) -> Unit,
+     onAdd: (String) -> Unit,
+-    /** 打开通用文件夹选择弹窗；这里不暴露文件系统根 "/"，只在存储卷里选。 */
++    /** 打开通用文件夹选择弹窗；可以回到文件系统根 "/"，备份根目录下的任意文件夹。 */
+     onOpenFolderPicker: (FolderPickerLauncher) -> Unit = {},
+     modifier: Modifier = Modifier,
+     /** 倒序：顶栏排序菜单里唯一对文件夹列表生效的开关。 */
+@@ -50,19 +50,25 @@ fun FileListScreen(
+     /** 顶栏选中的用户：+ 号打开的文件夹选择器看他的空间 */
+     currentUserId: Int = MediaPath.PRIMARY_USER_ID,
+ ) {
+-    // 文件 tab 的 + 号只在存储卷里选：要备份的目录都是用户能看见的那几个卷
++    // 文件 tab 的 + 号：除了存储卷，也能进「根目录」选系统里的文件夹（备份由 :root 读写）
+     val pickFolder: () -> Unit = {
+         onOpenFolderPicker(
+             FolderPickerLauncher(
+                 mode = FolderPickerMode.LOCAL,
+                 userId = currentUserId,
++                allowRoot = true,
+                 onPick = { path ->
+-                    val row = dirs.firstOrNull { it.packageName == path }
+-                    // 只剩备份的行（已移除备份目标）再选一次 = 重新加回目标
+-                    if (row != null && !row.onlyInBackup) {
+-                        AppLog.toastOnMain("已经在列表里了")
++                    if (path == "/") {
++                        // 弹窗在根目录已经收起了按钮，这里再挡一次：整盘备份没有意义
++                        AppLog.toastOnMain("根目录不能整体作为备份目标，请选择其中的文件夹")
+                     } else {
+-                        onAdd(path)
++                        val row = dirs.firstOrNull { it.packageName == path }
++                        // 只剩备份的行（已移除备份目标）再选一次 = 重新加回目标
++                        if (row != null && !row.onlyInBackup) {
++                            AppLog.toastOnMain("已经在列表里了")
++                        } else {
++                            onAdd(path)
++                        }
+                     }
+                 }
+             )
+diff --git a/app/src/test/java/com/cc/libackupnext/data/MediaPathTest.kt b/app/src/test/java/com/cc/libackupnext/data/MediaPathTest.kt
+index 58525fa..03a2cec 100644
+--- a/app/src/test/java/com/cc/libackupnext/data/MediaPathTest.kt
++++ b/app/src/test/java/com/cc/libackupnext/data/MediaPathTest.kt
+@@ -1,7 +1,9 @@
+ package com.cc.libackupnext.data
+ 
+ import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
+ import org.junit.Test
+ 
+ /**
+@@ -117,6 +119,27 @@ class MediaPathTest {
+         assertEquals("/storage/emulated/10/DCIM", MediaPath.forUser("/storage/emulated/0/DCIM/", 10))
+     }
+ 
++    // ==================== isInVolume ====================
++
++    @Test
++    fun `卷内路径`() {
++        assertTrue(MediaPath.isInVolume("/storage/emulated/0/DCIM"))
++        assertTrue(MediaPath.isInVolume("/data/media/10/DCIM"))
++        assertTrue(MediaPath.isInVolume("/storage/ABCD-1234/Music"))
++        assertTrue(MediaPath.isInVolume("/mnt/vendor-share"))
++        assertTrue(MediaPath.isInVolume("/sdcard/DCIM"))
++    }
++
++    @Test
++    fun `根目录下的系统目录不是卷`() {
++        // 这些路径现在也能作为备份目标：判成「卷」的话，媒体重建会去扫、
++        // 恢复还会把它们的属主改成 media_rw
++        assertFalse(MediaPath.isInVolume("/"))
++        assertFalse(MediaPath.isInVolume("/data/local/tmp"))
++        assertFalse(MediaPath.isInVolume("/system/app"))
++        assertFalse(MediaPath.isInVolume("DCIM"))
++    }
++
+     // ==================== backupKey ====================
+ 
+     @Test
+diff --git a/app/src/test/java/com/cc/libackupnext/data/target/TargetSpecsTest.kt b/app/src/test/java/com/cc/libackupnext/data/target/TargetSpecsTest.kt
+index adbb8ec..3add9cb 100644
+--- a/app/src/test/java/com/cc/libackupnext/data/target/TargetSpecsTest.kt
++++ b/app/src/test/java/com/cc/libackupnext/data/target/TargetSpecsTest.kt
+@@ -128,6 +128,20 @@ class TargetSpecsTest {
+         assertFalse(actions(app(isFrozen = true)).contains(ItemAction.FREEZE))
+     }
+ 
++    @Test
++    fun `根目录下的文件夹不给删除动作`() {
++        val spec = TargetSpecs.of(BackupTarget.DIR)
++
++        // rm -rf 落在 /system、/data 里会直接弄坏系统；备份 / 恢复不受影响
++        assertFalse(
++            "系统目录不该能删",
++            spec.actions(app(packageName = "/data/local/tmp")).contains(ItemAction.DELETE_DIR)
++        )
++        assertTrue(
++            spec.actions(app(packageName = "/storage/emulated/0/DCIM")).contains(ItemAction.DELETE_DIR)
++        )
++    }
++
+     @Test
+     fun `应用只在备份里时标记为不存在`() {
+         val spec = TargetSpecs.of(BackupTarget.APP)

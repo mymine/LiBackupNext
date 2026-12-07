@@ -129,6 +129,20 @@ class TargetSpecsTest {
     }
 
     @Test
+    fun `根目录下的文件夹不给删除动作`() {
+        val spec = TargetSpecs.of(BackupTarget.DIR)
+
+        // rm -rf 落在 /system、/data 里会直接弄坏系统；备份 / 恢复不受影响
+        assertFalse(
+            "系统目录不该能删",
+            spec.actions(app(packageName = "/data/local/tmp")).contains(ItemAction.DELETE_DIR)
+        )
+        assertTrue(
+            spec.actions(app(packageName = "/storage/emulated/0/DCIM")).contains(ItemAction.DELETE_DIR)
+        )
+    }
+
+    @Test
     fun `应用只在备份里时标记为不存在`() {
         val spec = TargetSpecs.of(BackupTarget.APP)
         assertTrue(spec.isMissing(app(onlyInBackup = true)))

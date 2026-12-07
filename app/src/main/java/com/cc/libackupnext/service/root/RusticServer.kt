@@ -378,10 +378,17 @@ object RusticServer {
                 byKind[SnapshotKind.DIR]?.let { id ->
                     emit(SnapshotKind.DIR, "running")
 
-                    // 和备份对称：写到 /data/media/0，而不是 FUSE 的 /sdcard。
+                    // 和备份对称：外部存储写到 /data/media/0，而不是 FUSE 的 /sdcard。
                     // 归属照系统自己写的来：模拟卷归 MediaProvider、SD 卡归 media_rw，属组一律 media_rw。
+                    // 根目录下的系统目录（/data/local/tmp、/system/…）不归 media_rw：属主留空（-1）
+                    // 不动，权限也保留快照里的，只把 SELinux 上下文对齐到父目录。
                     val target = File(MediaPath.physical(packageName))
-                    val (uid, gid) = externalStorageOwner(context, target.absolutePath)
+                    val external = isExternalStorage(target.absolutePath)
+                    val (uid, gid) = if (external) {
+                        externalStorageOwner(context, target.absolutePath)
+                    } else {
+                        -1 to -1
+                    }
                     val error = restoreSupport.restoreTree(
                         snapshotId = id,
                         target = target,
@@ -390,7 +397,7 @@ object RusticServer {
                         uid = uid,
                         gid = gid,
                         parentContext = true,
-                        dirMode = "2770"
+                        dirMode = if (external) "2770" else null
                     )
                     if (error != null) {
                         emit(SnapshotKind.DIR, "failed")

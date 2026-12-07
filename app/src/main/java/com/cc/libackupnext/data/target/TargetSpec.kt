@@ -1,6 +1,7 @@
 package com.cc.libackupnext.data.target
 
 import com.cc.libackupnext.data.BackupTarget
+import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.AppInfo
 
@@ -100,10 +101,18 @@ object TargetSpecs {
             iconKey = "folder",
             viewKind = TargetViewKind.DIR,
             helpLines = listOf(
+                "位置：内部存储 / SD 卡之外，也能进「根目录」选系统目录下的文件夹",
                 "备份：跳过.thumbnails 文件夹及.trashed 开头的文件/文件夹",
                 "恢复：覆盖同名文件，保留新增文件"
             ),
-            actions = { listOf(ItemAction.OPEN_DIR, ItemAction.DELETE_DIR) },
+            actions = { app ->
+                buildList {
+                    add(ItemAction.OPEN_DIR)
+                    // 根目录下的系统目录不给「删除文件夹」：rm -rf 落在 /system、/data 里
+                    // 会直接弄坏系统，备份 / 恢复已经够用了
+                    if (MediaPath.isInVolume(app.packageName)) add(ItemAction.DELETE_DIR)
+                }
+            },
             // 「已移除备份目标」才划线；磁盘存在性由界面的 exists 注入判（要按当前用户算，
             // 这里拿不到），见 TargetListing.dirRows
             isMissing = { app -> app.onlyInBackup }
