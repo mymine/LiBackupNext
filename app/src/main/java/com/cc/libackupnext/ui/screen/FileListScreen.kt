@@ -37,7 +37,7 @@ fun FileListScreen(
     listState: LazyListState,
     onOpen: (AppInfo) -> Unit,
     onAdd: (String) -> Unit,
-    /** 打开通用文件夹选择弹窗；这里不暴露文件系统根 "/"，只在存储卷里选。 */
+    /** 打开通用文件夹选择弹窗；可以回到文件系统根 "/"，备份根目录下的任意文件夹。 */
     onOpenFolderPicker: (FolderPickerLauncher) -> Unit = {},
     modifier: Modifier = Modifier,
     /** 倒序：顶栏排序菜单里唯一对文件夹列表生效的开关。 */
@@ -50,19 +50,25 @@ fun FileListScreen(
     /** 顶栏选中的用户：+ 号打开的文件夹选择器看他的空间 */
     currentUserId: Int = MediaPath.PRIMARY_USER_ID,
 ) {
-    // 文件 tab 的 + 号只在存储卷里选：要备份的目录都是用户能看见的那几个卷
+    // 文件 tab 的 + 号：除了存储卷，也能进「根目录」选系统里的文件夹（备份由 :root 读写）
     val pickFolder: () -> Unit = {
         onOpenFolderPicker(
             FolderPickerLauncher(
                 mode = FolderPickerMode.LOCAL,
                 userId = currentUserId,
+                allowRoot = true,
                 onPick = { path ->
-                    val row = dirs.firstOrNull { it.packageName == path }
-                    // 只剩备份的行（已移除备份目标）再选一次 = 重新加回目标
-                    if (row != null && !row.onlyInBackup) {
-                        AppLog.toastOnMain("已经在列表里了")
+                    if (path == "/") {
+                        // 弹窗在根目录已经收起了按钮，这里再挡一次：整盘备份没有意义
+                        AppLog.toastOnMain("根目录不能整体作为备份目标，请选择其中的文件夹")
                     } else {
-                        onAdd(path)
+                        val row = dirs.firstOrNull { it.packageName == path }
+                        // 只剩备份的行（已移除备份目标）再选一次 = 重新加回目标
+                        if (row != null && !row.onlyInBackup) {
+                            AppLog.toastOnMain("已经在列表里了")
+                        } else {
+                            onAdd(path)
+                        }
                     }
                 }
             )

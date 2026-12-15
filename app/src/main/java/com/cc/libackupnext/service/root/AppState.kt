@@ -13,6 +13,7 @@ import android.os.UserHandle
 import android.util.Log
 import com.cc.libackupnext.util.AppLog
 import com.android.internal.app.IAppOpsService
+import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.json.AppOpsFile
 import com.cc.libackupnext.data.json.AppStateFile
 import com.cc.libackupnext.service.json.parseJson
@@ -336,8 +337,18 @@ internal fun externalStorageOwner(context: Context, path: String): Pair<Int, Int
 }
 
 /**
+ * 是不是外部存储路径（模拟卷 / SD 卡 / 共享挂载）。
+ *
+ * 只有这里才按 media_rw 的语义修归属、刷 `2770`。根目录下的系统目录（/data/local/tmp、
+ * /system/…）属于别的属主：照搬这套会把它们 chown 成 media_rw，必须原样保留。
+ */
+internal fun isExternalStorage(path: String): Boolean = MediaPath.isInVolume(path)
+
+/**
  * 恢复后修正归属和 SELinux 上下文。
  *
+ * @param uid 属主。传负数表示**不改归属**（[gid] 同一规则）：根目录下的系统目录归谁
+ *   由系统自己定，恢复出来的文件按快照里的属主留着，只修上下文。
  * @param parentContext 用**父目录**的上下文而不是自己的。
  *   外部存储（/data/media/0/...）必须传 true —— 那里的文件不该带 MLS 类别，
  *   带上了就只有「类别相同」的那个应用能访问，别的应用连删除都做不到。
@@ -372,7 +383,10 @@ internal fun fixupTree(
     }
     val script = buildString {
         append("ctx=\$(ls -Zd \"$ctxSource\" | grep -o 'u:object_r:[^ ]*'); ")
-        append("chown -R $uid:$gid \"$path\"; ")
+        // 负数 = 这个路径的属主不属于外部存储，别动它
+        if (uid >= 0 && gid >= 0) {
+            append("chown -R $uid:$gid \"$path\"; ")
+        }
         append(chcon)
         if (dirMode != null) {
             append("; find \"$path\" -type d -exec chmod $dirMode {} +")

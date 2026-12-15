@@ -231,8 +231,8 @@ fun FolderPickerDialog(
      * 但用户看到的应该和主用户一样 —— 第一段是「内部存储」。
      */
     fun segmentsOf(path: String): List<PathSegment> {
-        val root = userRoot ?: return LocalVolumes.pathSegments(path, allowRoot)
-        if (!isUnder(path, root)) return LocalVolumes.pathSegments(path, allowRoot)
+        val root = userRoot ?: return LocalVolumes.pathSegments(path)
+        if (!isUnder(path, root)) return LocalVolumes.pathSegments(path)
         return buildList {
             add(PathSegment("内部存储", root))
             var current = root
@@ -403,7 +403,7 @@ fun FolderPickerDialog(
             label = "FolderPathTransition"
         ) { path ->
             // 按本页 path 算，旧页滑出期间不会串成新路径
-            val segments = remember(path, allowRoot, isLocal, userRoot) {
+            val segments = remember(path, isLocal, userRoot) {
                 when {
                     path == VOLUME_PAGE -> emptyList()
                     isLocal -> segmentsOf(path)
@@ -622,21 +622,35 @@ fun FolderPickerDialog(
 
             // 悬浮按钮：没有底栏背景、没有分隔线，直接浮在列表上。
             // 卷列表页还不是一个可选目录，不显示
+            val atFileSystemRoot = isLocal && page.path == "/"
             if (page.path != VOLUME_PAGE) {
-                Button(
-                    onClick = { onPick(visiblePath(page.path)) },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth(0.6f)
-                        .padding(bottom = 16.dp),
-                    shape = MaterialTheme.shapes.large,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    ),
-                    contentPadding = PaddingValues(vertical = 14.dp)
-                ) {
-                    Text("选择此文件夹", style = MaterialTheme.typography.titleMedium)
+                if (atFileSystemRoot) {
+                    // 根目录本身不是能备份的「文件夹」，整盘备份只会把系统塞进仓库
+                    Text(
+                        text = "根目录不能整体作为备份目标，请进入并选择其中的文件夹",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 24.dp)
+                            .padding(bottom = 24.dp)
+                    )
+                } else {
+                    Button(
+                        onClick = { onPick(visiblePath(page.path)) },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth(0.6f)
+                            .padding(bottom = 16.dp),
+                        shape = MaterialTheme.shapes.large,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        contentPadding = PaddingValues(vertical = 14.dp)
+                    ) {
+                        Text("选择此文件夹", style = MaterialTheme.typography.titleMedium)
+                    }
                 }
             }
         }

@@ -4,6 +4,7 @@ import android.os.Environment
 import android.os.storage.StorageManager
 import com.cc.libackupnext.App
 import com.cc.libackupnext.data.LocalVolume
+import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.PathSegment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -37,8 +38,8 @@ object LocalVolumes {
     private const val MMC_MAJOR = 179
 
     /**
-     * 第一屏入口：主卷是「内部存储」，SD 卡叫「SD卡」、其余已挂载的卷叫「外置存储」，
-     * /mnt 下的共享挂载按挂载表补到最后，allowRoot 时在内部存储之后补「根目录」("/")。
+     * 第一屏入口：allowRoot 时「根目录」("/") 排在最前，其后是主卷「内部存储」，
+     * SD 卡叫「SD卡」、其余已挂载的卷叫「外置存储」，/mnt 下的共享挂载按挂载表补到最后。
      * 未挂载或拿不到目录的卷跳过。
      *
      * @param internalRoot 覆盖「内部存储」的落点。看别的用户的空间时传
@@ -157,13 +158,17 @@ object LocalVolumes {
                     .thenBy { it.first.path }
             )
         val volumes = system.map { it.first }.toMutableList()
-        // 内部存储固定在第一行：order 0 排最前，系统没报主卷就在最前补一个，
-        // 保证第一屏永远能进内部存储
-        if (system.none { it.second == VolumeKind.INTERNAL }) {
+        // 内部存储是卷表里的第一项（order 0）；系统没报主卷就在最前补一个，保证第一屏永远能进内部存储。
+        // 后面的「根目录」插在它上面，所以这里先记下它的下标，换落点时不能按 0 算。
+        var internalIndex = system.indexOfFirst { it.second == VolumeKind.INTERNAL }
+        if (internalIndex < 0) {
             volumes.add(0, LocalVolume(localBrowseRoot, VolumeKind.INTERNAL.label))
+            internalIndex = 0
         }
         if (allowRoot) {
-            volumes.add(1, LocalVolume("/", "根目录"))
+            // 「根目录」比任何卷都更靠外一层，排在内部存储上面
+            volumes.add(0, LocalVolume("/", "根目录"))
+            internalIndex += 1
         }
         if (includeShares) {
             discoverShares(volumes.map { it.path })
@@ -174,25 +179,25 @@ object LocalVolumes {
         return if (internalRoot == null) {
             volumes
         } else {
-            listOf(volumes[0].copy(path = internalRoot)) + volumes.drop(1)
+            volumes.toMutableList().also {
+                it[internalIndex] = it[internalIndex].copy(path = internalRoot)
+            }
         }
     }
 
     /**
      * 把本地绝对路径拆成可点的面包屑，每段自带要跳转的绝对目录，UI 只负责渲染。
      *
-     * 显示名一律回查卷表：allowRoot=false 卷根整段换成卷名（内部存储 / 系统描述），
-     * 只显示卷内相对层级；allowRoot=true 显示完整绝对路径，但某一段正好是卷根时
-     * 也换成该卷名。点第一段（卷名）回到该卷根目录，回卷列表页走「..」。
+     * 落在某个卷里的路径显示「卷名 + 卷内相对层级」（内部存储 / DCIM，只看卷内层级）；
+     * 卷外的路径（根目录下的系统目录，例如 /data/local/tmp）从「根目录」开始显示完整路径。
+     * 点第一段（卷名 / 根目录）回到该卷根或文件系统根，回卷列表页走「..」。
      */
-    fun pathSegments(path: String, allowRoot: Boolean): List<PathSegment> {
+    fun pathSegments(path: String): List<PathSegment> {
         val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
         val volumes = read(false, true).filter { it.path != "/" }
-        val matched = if (allowRoot) null else {
-            volumes
-                .filter { path == it.path || path.startsWith("${it.path.trimEnd('/')}/") }
-                .maxByOrNull { it.path.length }
-        }
+        val matched = volumes
+            .filter { path == it.path || path.startsWith("${it.path.trimEnd('/')}/") }
+            .maxByOrNull { it.path.length }
         return buildList {
             if (matched != null) {
                 add(PathSegment(matched.label, matched.path))
@@ -217,4 +222,13 @@ object LocalVolumes {
             }
         }
     }
+
+    /**
+     * 这个路径的存在性只能问 root。
+     *
+     * 普通应用进程只看得到卷（内部存储 / SD 卡 / 共享挂载）里的目录；根目录下的
+     * /data、/system 这些系统目录它读不到，`File.isDirectory` 一律 false ——
+     * 拿它判「目录还在不在」会把刚加进来的目标立刻当成已删除。
+     */
+    fun needsRootStat(path: String): Boolean = !MediaPath.isInVolume(path)
 }

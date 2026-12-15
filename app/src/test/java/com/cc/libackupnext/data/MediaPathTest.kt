@@ -1,7 +1,9 @@
 package com.cc.libackupnext.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -115,6 +117,27 @@ class MediaPathTest {
         assertEquals("/storage/emulated/0/DCIM", MediaPath.normalize("/storage/emulated/10/DCIM/"))
         assertEquals("/data/media/10/DCIM", MediaPath.physical("/storage/emulated/10/DCIM/"))
         assertEquals("/storage/emulated/10/DCIM", MediaPath.forUser("/storage/emulated/0/DCIM/", 10))
+    }
+
+    // ==================== isInVolume ====================
+
+    @Test
+    fun `卷内路径`() {
+        assertTrue(MediaPath.isInVolume("/storage/emulated/0/DCIM"))
+        assertTrue(MediaPath.isInVolume("/data/media/10/DCIM"))
+        assertTrue(MediaPath.isInVolume("/storage/ABCD-1234/Music"))
+        assertTrue(MediaPath.isInVolume("/mnt/vendor-share"))
+        assertTrue(MediaPath.isInVolume("/sdcard/DCIM"))
+    }
+
+    @Test
+    fun `根目录下的系统目录不是卷`() {
+        // 这些路径现在也能作为备份目标：判成「卷」的话，媒体重建会去扫、
+        // 恢复还会把它们的属主改成 media_rw
+        assertFalse(MediaPath.isInVolume("/"))
+        assertFalse(MediaPath.isInVolume("/data/local/tmp"))
+        assertFalse(MediaPath.isInVolume("/system/app"))
+        assertFalse(MediaPath.isInVolume("DCIM"))
     }
 
     // ==================== backupKey ====================

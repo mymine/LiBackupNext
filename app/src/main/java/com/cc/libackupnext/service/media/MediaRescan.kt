@@ -51,7 +51,7 @@ interface MediaFileLister {
  * @param total 找到的媒体文件总数
  * @param truncated 超过 [AndroidMediaRescanner.MAX_FILES] 上限，后面的没扫
  * @param timedOut 超出总时间预算，提前收手
- * @param skipped 目标目录不在当前用户空间，根本没扫
+ * @param skipped 目标目录不在可索引的卷里（别的用户空间 / 根目录下的系统目录），根本没扫
  */
 data class RescanResult(
     val indexed: Int,
@@ -64,7 +64,7 @@ data class RescanResult(
     /** 给用户看的一句话，挂在进度窗口的这一步下面。 */
     val text: String
         get() = when {
-            skipped -> "目录不在当前用户空间，跳过索引重建"
+            skipped -> "目录不在可索引的卷里（别的用户空间 / 系统目录），跳过索引重建"
             timedOut -> "相册索引未完全更新（已处理 $indexed / $total 个文件）"
             truncated -> "已更新相册索引（$indexed 个文件，目录文件过多，只处理了前 $total 个）"
             // 找到文件但一个都没登记上，和「本来就没有媒体文件」是两回事，
@@ -85,6 +85,12 @@ internal class AndroidMediaRescanner(
         dir: String,
         onProgress: ((processed: Int, total: Int) -> Unit)?
     ): RescanResult = withContext(Dispatchers.IO) {
+        // 卷外（根目录下的系统目录，例如 /data/local/tmp）MediaProvider 不认识：
+        // 恢复照样成功，但这些文件进不了相册索引，扫一遍只是白跑
+        if (!MediaPath.isInVolume(dir)) {
+            return@withContext RescanResult(0, 0, false, false, skipped = true)
+        }
+
         // 跨用户的目录（分身 / 工作资料）主进程看不到：MANAGE_EXTERNAL_STORAGE 只覆盖
         // 自己那个用户空间。这种目录只能靠那个用户里的 MediaProvider 自己扫。
         // SD 卡这类不归属用户的路径（userOf 返回 null）不受影响。
