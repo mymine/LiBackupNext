@@ -131,7 +131,8 @@ fun RepoSetupDialog(
             initError = null
             val result = when {
                 editing != null ->
-                    admin.updateSavedRepo(editing, dialogRepo, dialogPassword)
+                    // 编辑成功即切为当前仓库
+                    admin.updateSavedRepo(editing, dialogRepo, dialogPassword, switchTo = true)
 
                 dialogRepo.protocol.isLocal ->
                     admin.initRepository(dialogRepo.path, dialogPassword)
@@ -142,7 +143,12 @@ fun RepoSetupDialog(
             isInitializing = false
             result
                 .onSuccess {
-                    AppLog.toastOnMain(if (editing != null) "仓库已保存" else "仓库初始化成功")
+                    val message = when {
+                        editing == null -> "仓库初始化成功"
+                        isCurrent -> "仓库已保存"
+                        else -> "仓库已保存并切换"
+                    }
+                    AppLog.toastOnMain(message)
                     onFinished()
                 }
                 .onFailure {

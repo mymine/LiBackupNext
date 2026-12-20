@@ -96,9 +96,10 @@ interface IRusticService {
    * 回收仓库空间（prune）：删掉没人引用的 pack。
    *
    * @param request 空请求 "{}"
+   * @param progress 进度区（stage 是各阶段名，见 PruneStage），可为 null
    * @return 成功返回空字符串；失败返回具体错误信息
    */
-  String prune(String request);
+  String prune(String request, in SharedMemory progress);
 
   /**
    * 只算不删：估算整理仓库能回收多少空间。

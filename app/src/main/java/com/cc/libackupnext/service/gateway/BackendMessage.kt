@@ -60,10 +60,15 @@ object BackendMessage {
     fun logText(source: BackendSource, raw: String): String =
         if (source == BackendSource.RCLONE) redact(raw) else raw
 
-    /** 原因 → 文案；认不出原因（null）才拿原文兜底。 */
-    fun shorten(source: BackendSource, raw: String, reason: FailureReason?): BriefMessage {
+    /** 原因 → 文案；认不出原因（null）才拿原文兜底。[path] 只有 404 才带。 */
+    fun shorten(
+        source: BackendSource,
+        raw: String,
+        reason: FailureReason?,
+        path: String? = null
+    ): BriefMessage {
         // 已知原因：只给一句中文，原文不进 UI（只进日志）
-        reason?.let { return BriefMessage(it.text) }
+        reason?.let { return BriefMessage(it.textFor(path)) }
 
         val wrapped = stripWrapper(raw)
         val clean = if (source == BackendSource.RUSTIC) unwrapRusticMessage(wrapped) else wrapped
@@ -77,12 +82,13 @@ object BackendMessage {
         error: String?,
         ok: Boolean,
         label: String,
-        reason: FailureReason? = null
+        reason: FailureReason? = null,
+        path: String? = null
     ): BriefMessage {
         val brief = if (ok) {
             BriefMessage("")
         } else {
-            shorten(source, error?.takeIf { it.isNotBlank() } ?: raw, reason)
+            shorten(source, error?.takeIf { it.isNotBlank() } ?: raw, reason, path)
         }
         val reasonPart = reason?.let { " reason=${it.wire}" }.orEmpty()
         // 短文本未经处理时 brief 与原文相同，不必在日志里再写一遍

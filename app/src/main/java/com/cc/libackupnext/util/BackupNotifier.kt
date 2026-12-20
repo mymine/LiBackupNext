@@ -17,6 +17,7 @@ import androidx.core.graphics.drawable.toBitmap
 import com.cc.libackupnext.MainActivity
 import com.cc.libackupnext.data.AppInfo
 import com.cc.libackupnext.data.BackupProgress
+import com.cc.libackupnext.data.PruneStage
 import com.cc.libackupnext.service.ProgressService
 import com.cc.libackupnext.service.operation.operationLifecycle
 import com.cc.libackupnext.service.operation.operationState
@@ -34,8 +35,14 @@ object BackupNotifier {
     private const val CHANNEL_ID = "backup_progress"
     const val NOTIFICATION_ID = 0x1001
 
+    /** 整理仓库的动作名：标题、前台服务兜底通知、完成文案都基于它。 */
+    private const val PRUNE_ACTION = "整理仓库"
+
     private var iconKey: String? = null
     private var icon: Bitmap? = null
+
+    /** 整理仓库上一次写进通知的文案：进度帧 60ms 一条，百分比不变时不重建通知。 */
+    private var lastPruneKey: String? = null
 
     /**
      * 是否还有进行中的备份 / 恢复。
@@ -226,6 +233,112 @@ object BackupNotifier {
         runCatching { manager.notify(NOTIFICATION_ID, notification) }
     }
 
+    /**
+     * 整理仓库开始：发 live 通知并拉起前台服务。
+     *
+     * 和备份 / 恢复共用同一个通知通道与 id：同一时间只会有一个前台操作，
+     * 整理期间切到后台也要能继续刷新进度。
+     */
+    fun startPrune(context: Context) {
+        ensureChannel(context)
+        operationLifecycle.begin()
+        reportedServiceGone = false
+        lastPruneKey = null
+
+        val initial = build(
+            context = context,
+            packageName = null,
+            userId = 0,
+            title = "正在$PRUNE_ACTION",
+            text = "",
+            shortText = "",
+            ongoing = true
+        )
+
+        runCatching {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, ProgressService::class.java)
+                    .putExtra(ProgressService.EXTRA_ACTION, PRUNE_ACTION)
+                    .putExtra(ProgressService.EXTRA_NOTIFICATION, initial)
+            )
+        }.onFailure {
+            AppLog.w(TAG, "start foreground service failed", it)
+        }
+    }
+
+    /** 整理仓库进度：只显示阶段名（通知里不显示百分比）。 */
+    fun updatePrune(context: Context, progress: BackupProgress) {
+        if (!running) return
+
+        val stage = PruneStage.of(progress.stage)
+        val stageLabel = stage?.title.orEmpty()
+        val text = if (stage == null) "正在准备…" else stageLabel
+
+        val key = "$text|$stageLabel"
+        if (key == lastPruneKey) return
+        lastPruneKey = key
+
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val notification = build(
+            context = context,
+            packageName = null,
+            userId = 0,
+            title = "正在$PRUNE_ACTION",
+            text = text,
+            shortText = stageLabel,
+            ongoing = true
+        )
+
+        // build 期间可能刚好结束，这里再确认一次
+        if (!running) return
+
+        // 只走前台服务通道：后台时普通 notify 在部分 ROM 上会被忽略
+        val service = ProgressService.instance
+        if (service != null) {
+            service.updateNotification(notification)
+        } else {
+            if (!reportedServiceGone) {
+                reportedServiceGone = true
+                AppLog.e("通知", "前台服务已不在，退回普通通知（后台可能不刷新）")
+            }
+            runCatching { manager.notify(NOTIFICATION_ID, notification) }
+                .onFailure { Log.w(TAG, "notify update failed", it) }
+        }
+    }
+
+    /** 整理仓库结束：把 live 通知改成完成态（失败时带原因），几秒后自动收起。 */
+    fun finishPrune(context: Context, failed: Boolean, detail: String = "") {
+        operationLifecycle.end()
+        lastPruneKey = null
+
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val notification = build(
+            context = context,
+            packageName = null,
+            userId = 0,
+            title = if (failed) "${PRUNE_ACTION}失败" else "${PRUNE_ACTION}完成",
+            text = if (failed) detail else "",
+            shortText = "",
+            ongoing = false,
+            promoted = false
+        )
+
+        // 收尾顺序同 finish()：先退前台，再换通知，避免部分 ROM 用最后一次前台快照盖回去
+        runCatching { ProgressService.instance?.finishAndStop() }
+        runCatching { manager.cancel(NOTIFICATION_ID) }
+        runCatching { manager.notify(NOTIFICATION_ID, notification) }
+            .onFailure { AppLog.w(TAG, "notify finish failed", it) }
+
+        // 延迟补发一次：cancel + notify 之间系统若正好在还原前台快照，会把完成态盖回进行中
+        runCatching {
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (running) return@postDelayed
+                runCatching { manager.notify(NOTIFICATION_ID, notification) }
+            }, 600)
+        }
+    }
+
     fun cancel(context: Context) {
         operationLifecycle.end()
 
@@ -245,7 +358,7 @@ object BackupNotifier {
                 "备份进度",
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "备份 / 恢复时的进度提示"
+                description = "备份 / 恢复 / 整理仓库时的进度提示"
                 setSound(null, null)
                 enableVibration(false)
                 setShowBadge(false)

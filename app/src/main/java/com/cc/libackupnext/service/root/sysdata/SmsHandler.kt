@@ -8,6 +8,7 @@ import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.json.SmsBackup
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
+import com.cc.libackupnext.util.AppLog
 
 /**
  * 短信：`content://sms`。
@@ -102,9 +103,11 @@ internal object SmsHandler : SystemDataHandler {
 
         if (rows.isEmpty()) return RestoreResult(0, skipped)
 
-        // 一次 bulkInsert 全写完：provider 内部还是逐条 insert，但只走一次 binder
+        // 分块 bulkInsert，单条记录不拆块
         val added = runCatching {
             ProviderAccess.bulkInsert(context, Telephony.Sms.CONTENT_URI, rows.toTypedArray())
+        }.onFailure {
+            AppLog.w(TAG, "写入失败（${rows.size} 条）", it)
         }.getOrDefault(0).coerceAtLeast(0)
 
         return RestoreResult(added = added, skipped = skipped, failed = rows.size - added)

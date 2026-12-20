@@ -96,7 +96,7 @@ class RestoreUseCaseTest {
             description: String?
         ): Result<Unit> = TODO()
 
-        override suspend fun prune(): Result<Int> = TODO()
+        override suspend fun prune(onProgress: (BackupProgress) -> Unit): Result<Int> = TODO()
         override suspend fun estimatePrune(): Result<Long> = TODO()
         override suspend fun exportSelfApk() = Unit
     }

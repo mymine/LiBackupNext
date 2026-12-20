@@ -26,7 +26,8 @@ internal fun opOf(request: String): String? = runCatching {
 internal fun failureJson(response: OkResponse?, fallback: String): String = OkResponse(
     ok = false,
     error = response?.error.orEmpty().ifBlank { fallback },
-    reason = response?.reason
+    reason = response?.reason,
+    path = response?.path
 ).toJsonText()
 
 /**

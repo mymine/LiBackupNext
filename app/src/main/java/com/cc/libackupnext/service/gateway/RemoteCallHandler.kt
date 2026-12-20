@@ -34,13 +34,15 @@ internal class RemoteCallHandler(
             error = failure.message,
             ok = false,
             label = label,
-            reason = failure.reason
+            reason = failure.reason,
+            path = failure.path
         )
         return BackendFailureException(
             message = brief.text.ifBlank { "操作失败" },
             detail = brief.detail,
             // 原文始终进 cause 链：UI 不显示它，但日志里要能查到
-            cause = cause ?: BackendRawException(BackendSource.RUSTIC, failure.message)
+            cause = cause ?: BackendRawException(BackendSource.RUSTIC, failure.message),
+            reason = failure.reason
         )
     }
 

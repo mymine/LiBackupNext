@@ -46,6 +46,10 @@ interface RepoProtocol {
     fun isComplete(repo: RemoteRepo): Boolean =
         fields(repo).all { !it.required || repo[it.id].isNotBlank() }
 
+    /** 并发上传 pack 数，1=串行；非法 / 越界按档位兜底。 */
+    fun uploadParallel(repo: RemoteRepo): Int =
+        parseUploadParallel(repo[FIELD_UPLOAD_PARALLEL], DEFAULT_UPLOAD_PARALLEL)
+
     /** 展示 / 日志用，绝不带密码或私钥。 */
     fun describe(repo: RemoteRepo): String =
         if (isLocal) "$label · ${repo.path}"
@@ -60,6 +64,19 @@ const val FIELD_AUTH = "auth"
 
 /** 地址 / 主机名在 [RemoteRepo.values] 里的通用键，各协议复用同一个表单字段。 */
 const val FIELD_HOST = "host"
+
+/** 公共滑块键与默认值。 */
+const val FIELD_UPLOAD_PARALLEL = "upload_parallel"
+const val DEFAULT_UPLOAD_PARALLEL = 4
+
+/** 滑块档位：1（串行）/ 2 / 4 / 6 / 8。 */
+val UPLOAD_PARALLEL_STEPS = listOf(1, 2, 4, 6, 8)
+
+/** 留空 / 非法回落 [default]，其余吸附到不小于它的档位。 */
+private fun parseUploadParallel(raw: String, default: Int): Int {
+    val value = raw.trim().toIntOrNull() ?: return default
+    return UPLOAD_PARALLEL_STEPS.firstOrNull { it >= value } ?: UPLOAD_PARALLEL_STEPS.last()
+}
 
 /** 表单字段描述：协议只声明「要什么」，具体控件由 UI 按类型渲染。 */
 sealed interface RepoField {
@@ -79,9 +96,7 @@ sealed interface RepoField {
         val placeholder: String = "",
         val secret: Boolean = false,
         val multiline: Boolean = false,
-        override val required: Boolean = false,
-        /** 纯数字字段：UI 只收数字字符。 */
-        val digitsOnly: Boolean = false
+        override val required: Boolean = false
     ) : RepoField
 
     /** 下拉选择，例如认证方式。 */

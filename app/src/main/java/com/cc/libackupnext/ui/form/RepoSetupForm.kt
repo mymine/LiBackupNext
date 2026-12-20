@@ -11,12 +11,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -29,17 +29,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cc.libackupnext.data.RemoteRepo
+import com.cc.libackupnext.data.protocol.FIELD_UPLOAD_PARALLEL
 import com.cc.libackupnext.data.protocol.RepoField
 import com.cc.libackupnext.data.protocol.RepoProtocols
+import com.cc.libackupnext.data.protocol.UPLOAD_PARALLEL_STEPS
 import com.cc.libackupnext.ui.theme.fieldDisabledBackground
 import com.cc.libackupnext.ui.theme.fieldDisabledLabelColor
 import com.cc.libackupnext.ui.theme.fieldDisabledTextColor
 import com.cc.libackupnext.ui.theme.warningBackground
 import com.cc.libackupnext.ui.theme.warningTextColor
+import kotlin.math.roundToInt
 
 /**
  * 仓库配置表单（本地 / 远程共用一个窗口，不再左右滑动切换）。
@@ -158,8 +160,7 @@ fun RepoSetupForm(
                             value = repo[field.id],
                             onValueChange = { onRepoChange(repo.with(field.id, it)) },
                             enabled = enabled,
-                            placeholder = field.placeholder,
-                            digitsOnly = field.digitsOnly
+                            placeholder = field.placeholder
                         )
                     }
 
@@ -222,6 +223,14 @@ fun RepoSetupForm(
         }
         Spacer(Modifier.height(6.dp))
         PasswordWarning()
+        if (!isLocal) {
+            Spacer(Modifier.height(10.dp))
+            UploadParallelSlider(
+                value = protocol.uploadParallel(repo),
+                enabled = enabled,
+                onValueChange = { onRepoChange(repo.with(FIELD_UPLOAD_PARALLEL, it.toString())) }
+            )
+        }
 
         if (showActions) {
             Spacer(Modifier.height(12.dp))
@@ -253,6 +262,50 @@ fun RepoSetupForm(
                     ) { Text("初始化仓库") }
                 }
             }
+        }
+    }
+}
+
+/** 远程仓库公共的并发上传滑块，值存 [FIELD_UPLOAD_PARALLEL]。 */
+@Composable
+private fun UploadParallelSlider(
+    value: Int,
+    enabled: Boolean,
+    onValueChange: (Int) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = if (enabled) colors.surfaceContainerHigh else colors.fieldDisabledBackground
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "并发上传数",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (enabled) colors.onSurfaceVariant else colors.fieldDisabledLabelColor,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = value.toString(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (enabled) colors.primary else colors.fieldDisabledLabelColor
+                )
+            }
+            Slider(
+                value = UPLOAD_PARALLEL_STEPS.indexOf(value).coerceAtLeast(0).toFloat(),
+                onValueChange = { onValueChange(UPLOAD_PARALLEL_STEPS[it.roundToInt()]) },
+                valueRange = 0f..UPLOAD_PARALLEL_STEPS.lastIndex.toFloat(),
+                steps = UPLOAD_PARALLEL_STEPS.size - 2,
+                enabled = enabled,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "同时上传的 pack 数，越大越快，也更占内存",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.outline
+            )
         }
     }
 }
@@ -304,9 +357,7 @@ private fun InputField(
     enabled: Boolean,
     placeholder: String,
     modifier: Modifier = Modifier,
-    trailing: (@Composable () -> Unit)? = null,
-    /** 只收数字字符，空值仍允许（由协议自己给缺省）。 */
-    digitsOnly: Boolean = false
+    trailing: (@Composable () -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     FieldSurface(
@@ -317,16 +368,9 @@ private fun InputField(
     ) {
         BasicTextField(
             value = value,
-            onValueChange = { raw ->
-                onValueChange(if (digitsOnly) raw.filter(Char::isDigit) else raw)
-            },
+            onValueChange = onValueChange,
             enabled = enabled,
             singleLine = true,
-            keyboardOptions = if (digitsOnly) {
-                KeyboardOptions(keyboardType = KeyboardType.Number)
-            } else {
-                KeyboardOptions.Default
-            },
             modifier = Modifier.fillMaxWidth(),
             textStyle = MaterialTheme.typography.bodyLarge.copy(
                 color = if (enabled) colors.onSurface else colors.fieldDisabledTextColor

@@ -22,6 +22,7 @@ import com.cc.libackupnext.service.root.RcloneServer
 import com.cc.libackupnext.service.root.RootServiceManager
 import com.cc.libackupnext.service.browse.LocalVolumes
 import com.cc.libackupnext.util.AppLog
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 主进程侧的 rclone 业务入口：目录浏览 / 新建文件夹，以及远程 restic 服务的地址。
@@ -43,6 +44,10 @@ object RcloneClient : DirectoryBrowser {
     @Volatile
     private var timeoutsReported = false
 
+    /** serve 换代计数：root 只有一个 serve 槽，任何仓库调 [ensureServe] 都可能顶掉当前的。 */
+    private val serveGenerationCounter = AtomicLong()
+    val serveGeneration: Long get() = serveGenerationCounter.get()
+
     private suspend fun getService(): IRcloneService = manager.getService()
 
     /**
@@ -57,23 +62,25 @@ object RcloneClient : DirectoryBrowser {
         val raw = invoke(getService())
         val envelope = runCatching { raw.parseJson<OkResponse>() }
             .getOrDefault(OkResponse(ok = false, error = raw))
+        val reason = if (envelope.ok) {
+            null
+        } else {
+            RcloneFailureClassifier.classify(envelope.error ?: raw)
+        }
         val brief = BackendMessage.record(
             source = BackendSource.RCLONE,
             raw = raw,
             error = envelope.error,
             ok = envelope.ok,
             label = label,
-            reason = if (envelope.ok) {
-                null
-            } else {
-                RcloneFailureClassifier.classify(envelope.error ?: raw)
-            }
+            reason = reason
         )
         if (!envelope.ok) {
             throw BackendFailureException(
                 message = brief.text.ifBlank { "远程操作失败" },
                 detail = brief.detail,
-                cause = BackendRawException(BackendSource.RCLONE, raw)
+                cause = BackendRawException(BackendSource.RCLONE, raw),
+                reason = reason
             )
         }
         raw
@@ -153,6 +160,7 @@ object RcloneClient : DirectoryBrowser {
      * key 含 inline 配置，配置一变 root 侧就停旧起新。
      */
     suspend fun ensureServe(repo: RemoteRepo): Result<String> = withContext(Dispatchers.IO) {
+        serveGenerationCounter.incrementAndGet()
         val startedAt = System.currentTimeMillis()
         val result = runCatching {
             val fs = RemoteBackend.serveFs(repo)

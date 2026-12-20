@@ -34,12 +34,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.cc.libackupnext.BuildConfig
+import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.service.display.screenOnSetting
 import com.cc.libackupnext.ui.PageContentPadding
 import com.cc.libackupnext.ui.component.AppDialog
 import com.cc.libackupnext.ui.component.CardGroup
 import com.cc.libackupnext.ui.component.SettingsCard
 import com.cc.libackupnext.ui.di.LocalBackupPrefs
+import com.cc.libackupnext.ui.di.LocalRepoAdmin
+import com.cc.libackupnext.ui.di.LocalRepoDisplay
 import com.cc.libackupnext.ui.di.LocalRepoWriter
 import com.cc.libackupnext.ui.di.LocalViewPrefs
 import com.cc.libackupnext.ui.dialog.ProfileMode
@@ -48,6 +51,7 @@ import com.cc.libackupnext.ui.dialog.PruneProgressDialog
 import com.cc.libackupnext.ui.util.AppIconStore
 import com.cc.libackupnext.ui.util.formatSize
 import com.cc.libackupnext.util.AppLog
+import com.cc.libackupnext.util.BackupNotifier
 import com.cc.libackupnext.util.KeepAwake
 import com.cc.libackupnext.util.LogReport
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +76,8 @@ fun SettingsContent(
     modifier: Modifier = Modifier,
     /** 当前仓库地址（展示用）：外层按仓库变化重新读仓库信息后传进来，这里只展示。 */
     repoAddress: String,
+    /** 当前仓库的逻辑标识：最大备份数按仓库保存。 */
+    repoLocation: String,
     /** 影响应用列表的设置项改动后通知外面重新加载。 */
     onSettingChanged: () -> Unit = {},
     /** 打开已添加仓库列表页。 */
@@ -84,6 +90,8 @@ fun SettingsContent(
     val clipboard = LocalClipboard.current
     // 整理仓库走接口：设置页只需要写能力
     val writer = LocalRepoWriter.current
+    val admin = LocalRepoAdmin.current
+    val repoDisplay = LocalRepoDisplay.current
     val backupPrefs = LocalBackupPrefs.current
     val viewPrefs = LocalViewPrefs.current
     // 下面那些开关是 remember 出来的本地副本，恢复成功后把它加一，所有 remember(key) 重新取一次初值。
@@ -91,6 +99,10 @@ fun SettingsContent(
     // 整理仓库（prune）
     var showCleanConfirm by remember { mutableStateOf(false) }
     var cleaning by remember { mutableStateOf(false) }
+    // 整理仓库的当前阶段进度（null = 还没收到第一帧）
+    var pruneProgress by remember { mutableStateOf<BackupProgress?>(null) }
+    // 整理远程仓库时的上传网速（字节/秒）
+    var pruneSpeed by remember { mutableStateOf(0L) }
     // 可回收空间：null 表示还没算出来
     var reclaimable by remember { mutableStateOf<Long?>(null) }
     var estimating by remember { mutableStateOf(false) }
@@ -126,8 +138,10 @@ fun SettingsContent(
     // 恢复时选好的文件
     var importUri by remember { mutableStateOf<Uri?>(null) }
 
-    // 最大备份数：0 表示不限，滑块直接改
-    var retentionLimit by remember(prefsVersion) { mutableStateOf(backupPrefs.retentionLimit) }
+    // 最大备份数：按当前仓库保存；换仓库或恢复配置后重新取初值
+    var retentionLimit by remember(prefsVersion, repoLocation) {
+        mutableStateOf(repoDisplay.retentionLimitAt(repoLocation))
+    }
 
     // 系统文件选择器：用户自己选目录和文件名，不需要任何权限
     val exportLogs = rememberLauncherForActivityResult(
@@ -242,7 +256,7 @@ fun SettingsContent(
                     limit = retentionLimit,
                     onLimitChange = {
                         retentionLimit = it
-                        backupPrefs.retentionLimit = it
+                        admin.setRetentionLimit(repoLocation, it)
                     }
                 )
             }
@@ -400,14 +414,34 @@ fun SettingsContent(
             onConfirm = {
                 showCleanConfirm = false
                 cleaning = true
+                pruneProgress = null
+                pruneSpeed = 0
                 scope.launch {
                     KeepAwake.acquire(context)
+                    BackupNotifier.startPrune(context)
                     val result = try {
                         // 彻底清理：repack 所有半空的包
-                        writer.prune()
+                        writer.prune { progress ->
+                            if (progress.state == BackupProgress.STATE_TRANSFER) {
+                                // 网速帧只改速度，不覆盖阶段进度、不刷通知
+                                pruneSpeed = progress.transferSpeed
+                            } else {
+                                pruneProgress = progress
+                                BackupNotifier.updatePrune(context, progress)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        // 协程被取消（页面销毁等）也要把 live 通知收掉，不能一直挂着
+                        BackupNotifier.finishPrune(context, failed = true, detail = t.message.orEmpty())
+                        throw t
                     } finally {
                         KeepAwake.release()
                     }
+                    BackupNotifier.finishPrune(
+                        context,
+                        failed = result.isFailure,
+                        detail = result.exceptionOrNull()?.message.orEmpty()
+                    )
                     cleaning = false
                     val removedIcons = result.getOrDefault(0)
                     AppLog.toastOnMain(when {
@@ -442,7 +476,7 @@ fun SettingsContent(
     }
 
     if (cleaning) {
-        PruneProgressDialog()
+        PruneProgressDialog(progress = pruneProgress, speed = pruneSpeed)
     }
 
     // 导出 / 恢复共用一个弹窗：失败原因就地显示，不再用 toast
@@ -467,8 +501,7 @@ fun SettingsContent(
 }
 
 /**
- * 最大备份数：0~10 的滑块，`0` 表示不限。
- *
+ * 最大备份数（按当前仓库保存）：0~10 的滑块，`0` 表示不限。
  * 用滑块而不是弹窗，是因为这个值只有一个维度、只有 11 个取值 ——
  * 点开弹窗再选一项再关闭，三步换一个数字，不如直接拖。
  * 卡片高度固定（副标题只写当前状态，不随值变长短），拖动时不会跳。
@@ -502,9 +535,9 @@ private fun RetentionLimitCard(
 
             Text(
                 text = if (limit <= 0) {
-                    "不自动删除，所有备份都留着"
+                    "当前仓库不自动删除，所有备份都留着"
                 } else {
-                    "超过 $limit 个备份后自动清理"
+                    "当前仓库超过 $limit 个备份后自动清理"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -5,9 +5,12 @@ import com.cc.libackupnext.data.BackupStep
 import com.cc.libackupnext.data.BackupStepStatus
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.BackupProgress
+import com.cc.libackupnext.data.FailureReason
+import com.cc.libackupnext.service.gateway.BackendFailureException
 import com.cc.libackupnext.service.gateway.RemoteInterruptedException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -57,8 +60,30 @@ class OperationRunnerTest {
 
         assertTrue(outcome is OperationOutcome.Failed)
         assertEquals(error, (outcome as OperationOutcome.Failed).error)
+        // 普通失败不停批
+        assertFalse(outcome.stopBatch)
         // 全部步骤都还没跑完，应该都被标成失败
         assertTrue(observed.all { it.status == BackupStepStatus.FAILED })
+    }
+
+    @Test
+    fun `404 失败不算断连但要停批`() = runBlocking {
+        val error = BackendFailureException(
+            "远程仓库中找不到data/fo/abc",
+            reason = FailureReason.NOT_FOUND
+        )
+
+        val outcome = runner.run(
+            steps = apkSteps(),
+            onSteps = {}
+        ) { _ ->
+            Result.failure<Unit>(error)
+        }
+
+        assertTrue(outcome is OperationOutcome.Failed)
+        outcome as OperationOutcome.Failed
+        assertEquals(error, outcome.error)
+        assertTrue(outcome.stopBatch)
     }
 
     @Test

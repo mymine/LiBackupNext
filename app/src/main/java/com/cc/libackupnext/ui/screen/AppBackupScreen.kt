@@ -671,7 +671,7 @@ fun AppBackupScreen(
             reader.loadEntries(displayApp.packageName, displayApp.name)
         }
         result.onFailure { t ->
-            if (BackendErrors.isConnectionLost(t)) {
+            if (BackendErrors.stopsBatch(t)) {
                 AppLog.toastOnMain(
                     t.message ?: BackendErrors.REMOTE_INTERRUPTED_MESSAGE,
                     longToast = true

@@ -30,7 +30,9 @@ data class OkResponse(
     // 失败响应由主进程重新拼成 JSON 传给上层，默认值不写出就会丢字段
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val ok: Boolean = false,
     val error: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    /** 404 时找不到的对象路径；其余原因为 null。 */
+    val path: String? = null
 )
 
 // ==================== 主进程 -> root / Rust 的请求 ====================
@@ -47,7 +49,8 @@ data class DeleteSnapshotsResponse(
     val ok: Boolean = false,
     val skipped: Int = 0,
     val error: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val path: String? = null
 )
 
 @Serializable
@@ -93,7 +96,8 @@ data class RepoLayoutResponse(
     val index: Boolean = false,
     val snapshots: Boolean = false,
     val error: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val path: String? = null
 )
 
 /**
@@ -219,7 +223,8 @@ data class ListSnapshotsResponse(
     val ok: Boolean = false,
     val snapshots: List<SnapshotDto> = emptyList(),
     val error: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val path: String? = null
 )
 
 /** Rust 的 OverviewSnapshot。 */
@@ -251,7 +256,8 @@ data class OverviewResponse(
     val ok: Boolean = false,
     val packages: List<PackageOverviewDto> = emptyList(),
     val error: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val path: String? = null
 )
 
 @Serializable
@@ -259,7 +265,8 @@ data class CleanupResponse(
     val ok: Boolean = false,
     val removed: Int = 0,
     val error: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val path: String? = null
 )
 
 @Serializable
@@ -267,7 +274,8 @@ data class EstimateResponse(
     val ok: Boolean = false,
     val bytes: Long = 0,
     val error: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val path: String? = null
 )
 
 /** root 侧统计出来的三类系统数据条数；key 是 SnapshotKind.key。 */

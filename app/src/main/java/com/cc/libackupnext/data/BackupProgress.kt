@@ -34,7 +34,7 @@ data class BackupProgress(
 ) {
     /** 中断帧给用户的那句话：wire 查 [FailureReason]，认不出按「连不上」兜底。 */
     val interruptedText: String
-        get() = FailureReason.of(reason)?.text ?: FailureReason.UNREACHABLE.text
+        get() = FailureReason.of(reason)?.textFor() ?: FailureReason.UNREACHABLE.text
 
     companion object {
         /** 字节进度帧的状态名。 */

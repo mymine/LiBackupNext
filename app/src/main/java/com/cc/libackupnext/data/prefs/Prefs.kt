@@ -32,6 +32,10 @@ interface RepoDisplay {
     /** 页面展示用的当前仓库地址：远程显示真实地址，业务仍用 [location]。 */
     val currentAddress: String
 
+    /** 指定仓库的最大备份数；`0` 表示不限，找不到也按 0（不清理）。 */
+    fun retentionLimitAt(location: String): Int =
+        savedRepos.firstOrNull { it.location == location }?.retentionLimit ?: 0
+
     /**
      * 日志导出用的脱敏地址：远程只留协议和主机，不含凭据。
      *
@@ -86,6 +90,9 @@ interface RepoPrefs : RepoDisplay {
 
     /** 只移除应用里的记录（含密码），不动仓库里的备份数据。 */
     fun removeSavedRepo(location: String)
+
+    /** 设置某个已保存仓库的最大备份数；`0` 表示不限。 */
+    fun setRetentionLimit(location: String, limit: Int)
 }
 
 /**
@@ -141,9 +148,9 @@ interface RestorePrefs {
 }
 
 /**
- * 备份行为与运行期状态：保留数、是否备份自身、常亮、图标来源、暂停列表、目录列表。
+ * 备份行为与运行期状态：是否备份自身、常亮、图标来源、暂停列表、目录列表。
  *
- * 这些决定「备份怎么做」，由 usecase 和设置页消费。
+ * 最大备份数按仓库保存在 `SavedRepo.retentionLimit`。
  */
 interface BackupPrefs : RestorePrefs {
 
@@ -152,14 +159,6 @@ interface BackupPrefs : RestorePrefs {
 
     /** 备份 / 恢复期间是否保持屏幕常亮。 */
     var keepScreenOn: Boolean
-
-    /**
-     * 超过几个备份开始清理；`0` 表示不限。
-     *
-     * 它只是**触发清理的阈值**：真正删哪几行由 `Retention` 按「是否被更新的某一次备份
-     * 整行替代」决定，所以实际行数可能比这个值多 —— 孤本和最近一次完整备份都优先于上限。
-     */
-    var retentionLimit: Int
 
     /** 是否从仓库里取「没有安装的应用」的图标。 */
     var fetchIconFromRepo: Boolean

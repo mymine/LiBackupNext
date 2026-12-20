@@ -123,6 +123,11 @@ impl SlotBoard {
         self.slots.get(stage).copied()
     }
 
+    /// 这个 stage 在本次清单里吗（Rust 侧 `BridgeProgress` 靠它过滤外来阶段）。
+    pub fn has_stage(&self, stage: &str) -> bool {
+        self.slot_of(stage).is_some()
+    }
+
     /// 改步骤状态。
     ///
     /// `files` 为 None 时按 0 写（和以前「running 帧不带 files」的表现一致：
@@ -150,6 +155,21 @@ impl SlotBoard {
             entry.reason = reason.map(|r| truncate_utf8(r, REASON_CAP)).unwrap_or("").to_string();
             entry.to_json(stage)
         };
+        self.writer.write(slot, body.as_bytes());
+    }
+
+    /// 写上传槽：累计字节 + 单文件速度（字节/秒）。
+    /// 单独写最小 JSON，不碰 [StageState]，免得把别的槽正文顶出 [BODY_CAP]。
+    pub fn set_transferred(&self, stage: &str, transferred: u64, speed: u64) {
+        let Some(slot) = self.slot_of(stage) else {
+            return;
+        };
+        let body = format!(
+            r#"{{"stage":"{}","state":"transfer","transferred":{},"transferSpeed":{}}}"#,
+            escape(stage),
+            transferred,
+            speed
+        );
         self.writer.write(slot, body.as_bytes());
     }
 
@@ -461,6 +481,31 @@ mod tests {
         let _second = unsafe { SlotBoard::new(base, &STAGES) };
         for slot in 0..SLOT_COUNT {
             assert!(unsafe { read_slot(base, slot) }.is_none(), "第 {slot} 格没清干净");
+        }
+    }
+
+    #[test]
+    fn board_writes_upload_counter() {
+        let mut mem = region();
+        let base = mem.as_mut_ptr() as *mut u8;
+        let mut stages = STAGES.to_vec();
+        stages.push("@upload");
+        let board = unsafe { SlotBoard::new(base, &stages) };
+        let slot = stages.iter().position(|s| *s == "@upload").unwrap();
+
+        board.set_transferred("@upload", 32_000_000, 8_000_000);
+
+        let (_, body) = unsafe { read_slot(base, slot) }.unwrap();
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"stage":"@upload","state":"transfer","transferred":32000000,"transferSpeed":8000000}"#
+        );
+        // 不认识的 stage 静默丢弃
+        board.set_transferred("@nope", 1, 1);
+        for i in 0..SLOT_COUNT {
+            if i != slot {
+                assert!(unsafe { read_slot(base, i) }.is_none(), "第 {i} 格不该被写");
+            }
         }
     }
 

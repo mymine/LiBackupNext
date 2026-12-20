@@ -163,20 +163,68 @@ class ProfileCodecTest {
                 protocol = "webdav",
                 path = "backup",
                 values = mapOf("host" to "https://dav.example.com", "user" to "me"),
-                password = "repo-pass"
+                password = "repo-pass",
+                retentionLimit = 5
             ),
             ProfileRepoDto(
                 id = "/storage/usb",
                 name = "U 盘",
                 protocol = "local",
                 path = "/storage/usb",
-                password = "local-pass"
+                password = "local-pass",
+                retentionLimit = 0
             )
         )
         val decoded = decode(ProfileCodec.encode(profile().copy(repos = repos)))
 
         assertTrue(decoded is ProfileDecode.Ok)
-        assertEquals(repos, (decoded as ProfileDecode.Ok).profile.repos)
+        val restored = (decoded as ProfileDecode.Ok).profile
+        assertEquals(repos, restored.repos)
+        assertEquals(listOf(5, 0), restored.repos.map { it.retentionLimit })
+    }
+
+    @Test
+    fun `旧版本配置的仓库没有上限字段，沿用旧的全局值`() {
+        // 旧版本导出的明文：仓库记录里没有 retentionLimit，全局设置在 settings.retentionLimit
+        val text = """
+            {
+              "schema": 1,
+              "exportedAt": "2026-12-10T00:40:03+08:00",
+              "tags": {},
+              "blocklist": [],
+              "settings": {
+                "sortType": "NAME",
+                "sortReverse": false,
+                "showSystemApps": true,
+                "colorSeed": "3B5B9B",
+                "colorStyle": "Vibrant",
+                "colorSpec": "SPEC_2021",
+                "backupSelf": true,
+                "keepScreenOn": false,
+                "retentionLimit": 3,
+                "fetchIconFromRepo": true,
+                "restoreSsaid": false,
+                "rescanMediaAfterRestore": true,
+                "checkUpdateOnLaunch": true,
+                "verboseLog": false
+              },
+              "repos": [
+                {
+                  "id": "/storage/usb",
+                  "name": "U 盘",
+                  "protocol": "local",
+                  "path": "/storage/usb",
+                  "password": "local-pass"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = decode(text)
+        assertTrue(decoded is ProfileDecode.Ok)
+        val restored = (decoded as ProfileDecode.Ok).profile
+        assertEquals(3, restored.settings.retentionLimit)
+        assertEquals(null, restored.repos.single().retentionLimit)
     }
 
     @Test

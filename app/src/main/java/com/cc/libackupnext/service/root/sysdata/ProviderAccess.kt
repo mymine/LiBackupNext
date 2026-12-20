@@ -87,13 +87,52 @@ internal object ProviderAccess {
         return ReleasingCursor(cursor) { connection.release() }
     }
 
-    /** 一次写一批，返回实际写入的行数。 */
+    /**
+     * 分块批量插入，返回实际写入的行数；某块失败即停止。
+     * 单次 binder 事务超 1 MiB 会抛 TransactionTooLargeException，按估算的 Parcel 大小切块，一行不拆。
+     */
     fun bulkInsert(context: Context, uri: Uri, values: Array<ContentValues>): Int {
-        if (!useExternalChannel) return context.contentResolver.bulkInsert(uri, values)
+        var added = 0
+        var start = 0
+        while (start < values.size) {
+            var end = start
+            var bytes = 0
+            while (end < values.size) {
+                val rowBytes = estimateBytes(values[end])
+                if (end > start && bytes + rowBytes > CHUNK_BYTES) break
+                bytes += rowBytes
+                end++
+            }
+            val count = try {
+                insertChunk(context, uri, values.copyOfRange(start, end))
+            } catch (t: Throwable) {
+                AppLog.e(TAG, "批量写入失败：第 ${start + 1}..$end 行（共 ${values.size} 行）", t)
+                return added
+            }
+            added += count.coerceAtLeast(0)
+            start = end
+        }
+        return added
+    }
 
-        val connection = connect(context, uri.authority) ?: return 0
+    /** 单次 binder 事务 1 MiB 上限，留足余量。 */
+    private const val CHUNK_BYTES = 256 * 1024
+
+    /** 估算一行在 Parcel 里的字节数，够用来切块即可。 */
+    private fun estimateBytes(values: ContentValues): Int =
+        8 + values.keySet().sumOf { key ->
+            4 + key.length * 2 + when (val value = values.get(key)) {
+                is String -> 4 + value.length * 2
+                is Long, is Double -> 12
+                else -> 8
+            }
+        }
+
+    private fun insertChunk(context: Context, uri: Uri, chunk: Array<ContentValues>): Int {
+        if (!useExternalChannel) return context.contentResolver.bulkInsert(uri, chunk)
+        val connection = connect(context, uri.authority) ?: error("取不到 provider：${uri.authority}")
         return try {
-            connection.provider.bulkInsert(context.attributionSource, uri, values)
+            connection.provider.bulkInsert(context.attributionSource, uri, chunk)
         } finally {
             connection.release()
         }

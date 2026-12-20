@@ -51,5 +51,35 @@ class FailureReasonTest {
         )
         assertFalse(FailureReason.PASSWORD.isTransport)
         assertFalse(FailureReason.REPO_INCOMPLETE.isTransport)
+        // 404 / 其他 4xx 不算断连，但要停批
+        assertFalse(FailureReason.NOT_FOUND.isTransport)
+        assertFalse(FailureReason.REMOTE_HTTP.isTransport)
+    }
+
+    @Test
+    fun `停批原因是断连加 404 和其他 4xx`() {
+        val stop = FailureReason.entries.filter { it.stopsBatch }.toSet()
+        assertEquals(
+            setOf(
+                FailureReason.UNREACHABLE,
+                FailureReason.AUTH,
+                FailureReason.TIMEOUT,
+                FailureReason.NOT_FOUND,
+                FailureReason.REMOTE_HTTP
+            ),
+            stop
+        )
+    }
+
+    @Test
+    fun `404 文案带路径，没路径退回通用文案`() {
+        assertEquals(
+            "远程仓库中找不到data/fo/foxxxaskdjfasa",
+            FailureReason.NOT_FOUND.textFor("data/fo/foxxxaskdjfasa")
+        )
+        assertEquals("远程仓库中找不到所需文件", FailureReason.NOT_FOUND.textFor(null))
+        assertEquals("远程仓库中找不到所需文件", FailureReason.NOT_FOUND.textFor("  "))
+        // 其他原因忽略 path
+        assertEquals(FailureReason.AUTH.text, FailureReason.AUTH.textFor("data/fo/x"))
     }
 }

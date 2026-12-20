@@ -60,7 +60,7 @@ import com.cc.libackupnext.service.usecase.RestoreUseCase
  *   ├─→ RusticWriterGateway  : RepoWriter + DeviceGateway
  *   └─→ RusticAdminGateway   : RepoAdmin
  *
- * DefaultBackupUseCase(reader, writer, backupPrefs, device)
+ * DefaultBackupUseCase(reader, writer, backupPrefs, device, repoDisplay)
  * DefaultRestoreUseCase(writer, planner, device, backupTargets)
  * ```
  * 三个网关共用同一个 [RusticSession]：它们共享 root 服务绑定与凭据注入状态，
@@ -132,7 +132,7 @@ class AppContainer(private val app: Application) {
 
     /** 备份编排：暂停应用 → 写仓库 → 清理过期 → 导出自身 APK。 */
     val backup: BackupUseCase by lazy {
-        DefaultBackupUseCase(reader, writer, backupPrefs, device)
+        DefaultBackupUseCase(reader, writer, backupPrefs, device, repoDisplay)
     }
 
     /** 恢复编排：前置判断 → 停应用 → 写回 → 重建媒体索引。 */

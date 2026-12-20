@@ -16,7 +16,7 @@ import java.io.File
  * 各协议的配置项由 data/protocol 里的协议文件给出（[com.cc.libackupnext.data.protocol.RepoProtocol.rcloneOptions]），
  * 这里只负责把 type / _root 与它们拼成 JSON，不再认识任何具体协议。
  * [RcloneClient] 用它们拼请求，UI 只把 [RemoteRepo] 交给业务层，不接触这些字符串。
- * rustic 侧的 options 只带 ensureServe 临时取回的 rest_url，不含 inline 配置。
+ * rustic 侧的 options 只带 ensureServe 临时取回的 rest_url 与并发上传数，不含 inline 配置。
  */
 object RemoteBackend {
 
@@ -37,8 +37,10 @@ object RemoteBackend {
      *
      * [restUrl] 是 [RcloneClient.ensureServe] 本次会话临时取回的地址，含随机
      * token 和端口，只在当前 root 进程内有效，绝不写进 RepoPrefs。
+     * [uploadParallel] 同样只在本次会话下发。
      */
-    fun optionsFor(restUrl: String): String = BackendOptions(restUrl).toJsonText()
+    fun optionsFor(restUrl: String, uploadParallel: Int): String =
+        BackendOptions(restUrl, uploadParallel.toString()).toJsonText()
 
     /** serve restic 用的 inline 配置：仓库路径作为起始目录，不是从服务根开始。 */
     fun serveFs(repo: RemoteRepo): String = fsJson(repo, repo.path.ifBlank { "/" })

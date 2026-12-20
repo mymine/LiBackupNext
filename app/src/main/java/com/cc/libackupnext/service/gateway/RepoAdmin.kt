@@ -41,11 +41,16 @@ interface RepoAdmin {
         switching: Boolean = false
     ): Result<Unit>
 
-    /** 编辑已添加的仓库：校验通过才更新清单；改的是当前仓库时同步当前凭据。 */
+    /**
+     * 编辑已添加的仓库：校验通过才更新清单；改的是当前仓库时同步当前凭据。
+     *
+     * @param switchTo 校验通过后同时切为当前仓库；编辑当前仓库时无论传什么都同步新凭据
+     */
     suspend fun updateSavedRepo(
         old: SavedRepo,
         form: RemoteRepo,
-        password: String
+        password: String,
+        switchTo: Boolean = false
     ): Result<Unit>
 
     /** 凭据需要重新对齐（初始化成功 / 服务重启）：下次调用重新注入真源。 */
@@ -53,6 +58,9 @@ interface RepoAdmin {
 
     /** 从「已添加仓库」清单里移除一条（含密码），不动仓库里的备份数据。 */
     fun removeSavedRepo(location: String)
+
+    /** 设置某个已保存仓库的最大备份数；`0` 表示不限。 */
+    fun setRetentionLimit(location: String, limit: Int)
 
     /**
      * 只测连接、不建库、不落盘：给仓库配置表单的「测试连接」用。

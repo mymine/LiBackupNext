@@ -31,7 +31,9 @@ data class ProfileRepoDto(
     val path: String,
     val values: Map<String, String> = emptyMap(),
     /** rustic 仓库密码。 */
-    val password: String
+    val password: String,
+    /** 该仓库的最大备份数；旧配置文件没有此字段，导入时用旧全局值兜底。 */
+    val retentionLimit: Int? = null
 )
 
 /**
@@ -51,7 +53,8 @@ data class ProfileSettingsDto(
     val colorSpec: String,
     val backupSelf: Boolean,
     val keepScreenOn: Boolean,
-    val retentionLimit: Int,
+    /** 旧版全局最大备份数，仅用于导入旧配置时兜底。 */
+    val retentionLimit: Int = 0,
     val fetchIconFromRepo: Boolean,
     val restoreSsaid: Boolean,
     val rescanMediaAfterRestore: Boolean,

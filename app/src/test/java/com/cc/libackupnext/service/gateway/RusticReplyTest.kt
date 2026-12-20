@@ -20,8 +20,12 @@ import org.junit.Test
  */
 class RusticReplyTest {
 
-    private fun reply(ok: Boolean, error: String?, reason: String? = null): String =
-        OkResponse(ok = ok, error = error, reason = reason).toJsonText()
+    private fun reply(
+        ok: Boolean,
+        error: String?,
+        reason: String? = null,
+        path: String? = null
+    ): String = OkResponse(ok = ok, error = error, reason = reason, path = path).toJsonText()
 
     // ==================== 协议解析 ====================
 
@@ -62,6 +66,37 @@ class RusticReplyTest {
         assertTrue(failure!!.transport)
     }
 
+    @Test
+    fun `404 带路径且不算断连但停批`() {
+        val failure = parseRusticReply(
+            reply(
+                ok = false,
+                error = "HTTP status client error (404 Not Found) for url",
+                reason = FailureReason.NOT_FOUND.wire,
+                path = "data/fo/foxxxaskdjfasa"
+            )
+        )!!
+        assertEquals(FailureReason.NOT_FOUND, failure.reason)
+        assertEquals("data/fo/foxxxaskdjfasa", failure.path)
+        assertFalse(failure.transport)
+        assertTrue(failure.reason!!.stopsBatch)
+    }
+
+    @Test
+    fun `404 非断连异常仍要停批`() {
+        val e = BackendFailureException(
+            "远程仓库中找不到data/fo/abc",
+            reason = FailureReason.NOT_FOUND
+        )
+        assertFalse(BackendErrors.isConnectionLost(e))
+        assertTrue(BackendErrors.stopsBatch(e))
+        // 包在 cause 链里也认得出
+        assertTrue(BackendErrors.stopsBatch(RuntimeException("wrap", e)))
+        // 断连仍是停批，普通失败不停
+        assertTrue(BackendErrors.stopsBatch(RemoteInterruptedException("无法连接到远程服务器")))
+        assertFalse(BackendErrors.stopsBatch(IllegalStateException("普通失败")))
+    }
+
     /** 少数 root 侧分支直接返回一句中文（不是 JSON）：按未知原因原样显示，不能当成成功。 */
     @Test
     fun `非 JSON 的错误文本按未知原因处理`() {
@@ -76,6 +111,12 @@ class RusticReplyTest {
         assertTrue(failureOf("boom", FailureReason.AUTH.wire, "查询快照失败").transport)
         assertNull(failureOf("boom", null, "查询快照失败").reason)
         assertEquals("查询快照失败", failureOf(null, null, "查询快照失败").message)
+        // path 透传；空白路径当没有
+        assertEquals(
+            "data/ab/abcdef",
+            failureOf("boom", FailureReason.NOT_FOUND.wire, "查询快照失败", "data/ab/abcdef").path
+        )
+        assertNull(failureOf("boom", FailureReason.NOT_FOUND.wire, "查询快照失败", " ").path)
     }
 
     // ==================== 文案 ====================
@@ -92,6 +133,26 @@ class RusticReplyTest {
         assertEquals("密码有误，请确认密码", brief.text)
         // 已知原因不给原文：detail 为 null，弹窗不会显示那段英文
         assertNull(brief.detail)
+    }
+
+    @Test
+    fun `404 文案带路径，没路径退回通用文案`() {
+        val withPath = BackendMessage.shorten(
+            source = BackendSource.RUSTIC,
+            raw = "HTTP status client error (404 Not Found) for url (http://***@127.0.0.1:1/data/fo/abc)",
+            reason = FailureReason.NOT_FOUND,
+            path = "data/fo/abc"
+        )
+        assertEquals("远程仓库中找不到data/fo/abc", withPath.text)
+        assertNull(withPath.detail)
+
+        val noPath = BackendMessage.shorten(
+            source = BackendSource.RUSTIC,
+            raw = "HTTP status client error (404 Not Found)",
+            reason = FailureReason.NOT_FOUND
+        )
+        assertEquals("远程仓库中找不到所需文件", noPath.text)
+        assertNull(noPath.detail)
     }
 
     @Test

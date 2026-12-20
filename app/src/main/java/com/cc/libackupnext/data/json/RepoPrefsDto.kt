@@ -31,7 +31,9 @@ data class SavedRepoDto(
     val name: String = "",
     val location: String = "",
     val password: String = "",
-    val remote: RemoteRepoDto? = null
+    val remote: RemoteRepoDto? = null,
+    /** 最大备份数；旧清单缺省读成 0（不限）。 */
+    val retentionLimit: Int = 0
 )
 
 // ==================== 业务模型 <-> 清单 DTO ====================
@@ -57,7 +59,8 @@ fun SavedRepo.toDto(): SavedRepoDto = SavedRepoDto(
     name = name,
     location = location,
     password = password,
-    remote = remote?.toDto()
+    remote = remote?.toDto(),
+    retentionLimit = retentionLimit
 )
 
 fun SavedRepoDto.toModel(): SavedRepo = SavedRepo(
@@ -65,5 +68,6 @@ fun SavedRepoDto.toModel(): SavedRepo = SavedRepo(
     name = name,
     location = location,
     password = password,
-    remote = remote?.toModel()
+    remote = remote?.toModel(),
+    retentionLimit = retentionLimit
 )

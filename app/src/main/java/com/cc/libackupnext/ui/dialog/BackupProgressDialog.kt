@@ -38,9 +38,9 @@ import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.ui.component.AppSurfaceDialog
 import com.cc.libackupnext.ui.theme.rememberProgressFraction
+import com.cc.libackupnext.ui.util.formatElapsed
 import com.cc.libackupnext.ui.util.formatSize
 import kotlinx.coroutines.delay
-import java.util.Locale
 
 /**
  * 「重建媒体数据库」这一步的标题。
@@ -394,19 +394,6 @@ private fun currentStepText(sections: List<ProgressSection>): String {
 /** 0..99：到 100% 就说明分母不准了，宁可停在 99 等真正完成。 */
 private fun percent(current: Long, total: Long): Int =
     if (total <= 0) 0 else ((current * 100) / total).coerceIn(0L, 99L).toInt()
-
-/** `1:23` / `12:05` / `1:02:03`。 */
-private fun formatElapsed(millis: Long): String {
-    val total = millis / 1_000
-    val hours = total / 3_600
-    val minutes = (total % 3_600) / 60
-    val seconds = total % 60
-    return if (hours > 0) {
-        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
-    } else {
-        String.format(Locale.US, "%d:%02d", minutes, seconds)
-    }
-}
 
 /** 传输量文案：`已上传 680.0 MB · 8.4 MB/s`。速度为 0 时不写，免得看起来像停了。 */
 private fun transferText(transferred: Long, speed: Long, isRestore: Boolean): String {

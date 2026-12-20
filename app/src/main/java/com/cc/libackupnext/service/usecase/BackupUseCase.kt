@@ -1,6 +1,7 @@
 package com.cc.libackupnext.service.usecase
 
 import com.cc.libackupnext.data.prefs.BackupPrefs
+import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupGroup
 import com.cc.libackupnext.data.BackupRequest
@@ -75,6 +76,7 @@ internal class DefaultBackupUseCase(
     private val writer: RepoWriter,
     private val backupPrefs: BackupPrefs,
     private val device: DeviceGateway,
+    private val repoDisplay: RepoDisplay,
 ) : BackupUseCase {
 
     private companion object {
@@ -94,6 +96,8 @@ internal class DefaultBackupUseCase(
         if (groups.isEmpty()) {
             return Result.failure(IllegalStateException("请先选择要备份的内容"))
         }
+        // 写前取一次，避免备份期间切换仓库用错上限
+        val limit = repoDisplay.retentionLimitAt(repoDisplay.location)
         val result = withAppPaused(app) {
             writer.write(
                 request = request(app, groups),
@@ -108,6 +112,7 @@ internal class DefaultBackupUseCase(
 
         // 清理放在暂停结束之后：应用已经恢复运行，没必要为收尾多冻它几秒
         val cleaned = enforceRetention(
+            limit = limit,
             packageName = app.packageName,
             knownCount = knownBackupCount,
             justWritten = operationId
@@ -169,15 +174,16 @@ internal class DefaultBackupUseCase(
      *
      * 清理是收尾，不是备份本身：失败不回滚、也不改备份结果。
      *
+     * @param limit 当前仓库的最大备份数，`<= 0` 表示不限
      * @param knownCount 调用方已知的行数，没到上限就跳过（省掉一次查仓库的 IPC）
      * @param justWritten 刚写进去那次备份的时间戳，用来精确排除刚写入的行
      */
     private suspend fun enforceRetention(
+        limit: Int,
         packageName: String,
         knownCount: Int?,
         justWritten: Long
     ): Int {
-        val limit = backupPrefs.retentionLimit
         if (limit <= 0) return 0
         if (knownCount != null && knownCount + 1 <= limit) return 0
 

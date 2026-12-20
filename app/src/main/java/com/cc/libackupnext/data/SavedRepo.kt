@@ -16,7 +16,9 @@ data class SavedRepo(
     val location: String,
     val password: String,
     /** 远程配置（含服务凭据）；本地仓库为 null。编辑弹窗由此还原表单。 */
-    val remote: RemoteRepo? = null
+    val remote: RemoteRepo? = null,
+    /** 最大备份数；`0` 表示不限，跟着仓库记录走。 */
+    val retentionLimit: Int = 0
 ) {
     val isRemote: Boolean get() = remote != null
 
@@ -40,7 +42,8 @@ data class SavedRepo(
             location: String,
             password: String,
             remote: RemoteRepo?,
-            name: String = ""
+            name: String = "",
+            retentionLimit: Int = 0
         ): SavedRepo = SavedRepo(
             id = remote?.id ?: location,
             name = when {
@@ -50,7 +53,8 @@ data class SavedRepo(
             },
             location = location,
             password = password,
-            remote = remote
+            remote = remote,
+            retentionLimit = retentionLimit
         )
     }
 }

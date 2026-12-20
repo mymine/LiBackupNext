@@ -38,9 +38,15 @@ data class EnsureServeResponse(
     val error: String? = null
 )
 
-/** rustic_backend 的 options；rest_url 只在本次会话有效，绝不落盘。 */
+/**
+ * rustic_backend 的 options；`rest_url` / `upload_parallel` 只在本次会话有效，不落盘。
+ * 值必须是字符串：Rust 侧是 `BTreeMap<String, String>`，数字会让整张 map 解析失败。
+ */
 @Serializable
-data class BackendOptions(@SerialName("rest_url") val restUrl: String)
+data class BackendOptions(
+    @SerialName("rest_url") val restUrl: String,
+    @SerialName("upload_parallel") val uploadParallel: String
+)
 
 /** `core/stats` 的裁剪结果。`bytes` 是进程内累计值，不是本次备份量 —— 调用方自己减基线。 */
 @Serializable

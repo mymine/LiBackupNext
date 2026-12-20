@@ -11,12 +11,12 @@ import com.cc.libackupnext.util.AppLog
 import com.cc.libackupnext.util.KeepAwake
 
 /**
- * 备份 / 恢复 / 删除期间的常驻前台服务。
+ * 备份 / 恢复 / 整理仓库期间的常驻前台服务。
  *
  * 让进程保持在前台，否则应用切到后台几秒后就会被系统冻结；
  * 通过 [KeepAwake] 持一把 Partial WakeLock，屏幕熄灭 / 进入 Doze 时 CPU 不被挂起。
  *
- * 服务结束时释放 WakeLock；整理仓库这类不走服务的操作由调用方自行 acquire / release。
+ * 服务结束时释放 WakeLock；删除这类不走服务的操作由调用方自行 acquire / release。
  */
 class ProgressService : Service() {
 
@@ -58,21 +58,25 @@ class ProgressService : Service() {
      *
      * 应用在后台时，直接 `NotificationManager.notify()` 更新「前台服务通知」在部分 ROM 上
      * 会被忽略（系统只认 [startForeground] 的更新），通知就卡在最后一次刷新的状态。
+     *
+     * @return 是否成功交给系统；失败时调用方退回普通 notify
      */
-    fun updateNotification(notification: Notification) {
-        runCatching {
+    fun updateNotification(notification: Notification): Boolean {
+        val result = runCatching {
             startForeground(
                 BackupNotifier.NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             )
-        }.onFailure {
+        }
+        result.onFailure {
             // 通知刷新会反复走到这里，只在首次失败时落盘。
             if (!reportedUpdateFailure) {
                 reportedUpdateFailure = true
                 AppLog.e("通知", "更新前台通知失败", it)
             }
         }
+        return result.isSuccess
     }
 
     private var reportedUpdateFailure = false

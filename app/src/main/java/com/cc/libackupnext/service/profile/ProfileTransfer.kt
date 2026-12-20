@@ -117,7 +117,8 @@ class PrefsProfileTransfer(
             blocklistPrefs.replace(profile.blocklist)
             writeSettings(profile.settings)
 
-            val restored = profile.repos.map { it.toSavedRepo() }
+            val legacy = profile.settings.retentionLimit
+            val restored = profile.repos.map { it.toSavedRepo(legacy) }
             repoPrefs.setSavedRepos(restored)
             repoPrefs.setRemoteRepos(restored.mapNotNull { it.remote })
         }
@@ -132,7 +133,8 @@ class PrefsProfileTransfer(
         colorSpec = viewPrefs.colorSpec,
         backupSelf = backupPrefs.backupSelf,
         keepScreenOn = backupPrefs.keepScreenOn,
-        retentionLimit = backupPrefs.retentionLimit,
+        // 旧版全局字段，新版本按仓库保存
+        retentionLimit = 0,
         fetchIconFromRepo = backupPrefs.fetchIconFromRepo,
         restoreSsaid = backupPrefs.restoreSsaid,
         rescanMediaAfterRestore = backupPrefs.rescanMediaAfterRestore,
@@ -152,7 +154,6 @@ class PrefsProfileTransfer(
 
         backupPrefs.backupSelf = settings.backupSelf
         backupPrefs.keepScreenOn = settings.keepScreenOn
-        backupPrefs.retentionLimit = settings.retentionLimit
         backupPrefs.fetchIconFromRepo = settings.fetchIconFromRepo
         backupPrefs.restoreSsaid = settings.restoreSsaid
         backupPrefs.rescanMediaAfterRestore = settings.rescanMediaAfterRestore
@@ -177,20 +178,22 @@ private fun SavedRepo.toProfileDto(): ProfileRepoDto {
         protocol = form.protocolKey,
         path = form.path,
         values = form.values,
-        password = password
+        password = password,
+        retentionLimit = retentionLimit
     )
 }
 
 private fun ProfileRepoDto.form(): RemoteRepo =
     RemoteRepo(id = id, name = name, protocolKey = protocol, path = path, values = values)
 
-private fun ProfileRepoDto.toSavedRepo(): SavedRepo {
+private fun ProfileRepoDto.toSavedRepo(legacyLimit: Int): SavedRepo {
     val form = form()
     return SavedRepo(
         id = id,
         name = name.ifBlank { form.protocol.label },
         location = form.location,
         password = password,
-        remote = form.takeIf { !it.protocol.isLocal }
+        remote = form.takeIf { !it.protocol.isLocal },
+        retentionLimit = retentionLimit ?: legacyLimit
     )
 }

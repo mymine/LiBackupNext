@@ -8,6 +8,7 @@ import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.data.BackupRequest
 import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.BackupTarget
+import com.cc.libackupnext.data.PruneStage
 import com.cc.libackupnext.data.Retention
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.SnapshotOverride
@@ -422,31 +423,76 @@ internal class RusticWriterGateway(
     /**
      * 整理仓库：先回收孤儿图标，再回收已删除备份占用的空间。
      *
-     * 只有一个入口（设置页），所以固定做彻底清理（repack 所有半空的包）。
+     * 只有一个入口（设置页），固定做彻底清理（repack 所有半空的包）。
      * 顺序很重要：先删图标快照，它占的数据块才能在同一次 prune 里被回收。
      *
+     * 远程仓库整理时，Rust 把累计上传字节写进专用槽（[PruneStage.TRANSFER_KEY]），
+     * 这里换算成网速，合成 `transfer` 帧走同一条回调。
+     *
+     * @param onProgress 进度回调：阶段帧是完整状态（full=true）；transfer 帧只带网速
      * @return 清掉的孤儿图标数量（没有就是 0）
      */
-    override suspend fun prune(): Result<Int> = withContext(Dispatchers.IO) {
-        try {
-            // 删除孤儿图标后再整理空间；前一步失败（含测连失败）直接中断
-            val removedIcons = cleanOrphanIcons().getOrElse {
-                return@withContext Result.failure(it)
-            }
+    override suspend fun prune(onProgress: (BackupProgress) -> Unit): Result<Int> =
+        withContext(Dispatchers.IO) {
+            try {
+                // 删除孤儿图标后再整理空间；前一步失败（含测连失败）直接中断
+                val removedIcons = cleanOrphanIcons().getOrElse {
+                    return@withContext Result.failure(it)
+                }
 
-            val failure = parseRusticReply(
-                session.remote.call { session.service().prune(EMPTY_REQUEST) }
-            )
-            if (failure != null) {
-                return@withContext Result.failure(session.remote.error(failure))
-            }
+                // 进度通道只覆盖 prune；孤儿图标清理没有进度帧，界面显示「正在准备」
+                val channel = ProgressChannel.open()
+                val tracker = PruneUploadTracker()
+                val deliver: (BackupProgress) -> Unit = { parsed ->
+                    if (parsed.stage == PruneStage.TRANSFER_KEY) {
+                        tracker.onBytes(parsed.transferred, parsed.transferSpeed)
+                    } else {
+                        if (parsed.stage.isNotBlank()) tracker.stage = parsed.stage
+                        onProgress(parsed)
+                    }
+                }
+                val pump = channel?.let { ch -> launch { ch.pump(deliver) } }
+                // 本地仓库没有上传，不轮询
+                val ticker = if (!repoPrefs.isRemote) null else launch {
+                    while (true) {
+                        delay(TRANSFER_POLL_INTERVAL_MS)
+                        val stage = tracker.stage
+                        if (stage.isEmpty()) continue
+                        val speed = tracker.speed(SystemClock.elapsedRealtime())
+                        if (speed <= 0) continue
+                        onProgress(
+                            BackupProgress(
+                                stage = stage,
+                                state = BackupProgress.STATE_TRANSFER,
+                                transferred = tracker.latestBytes(),
+                                transferSpeed = speed
+                            )
+                        )
+                    }
+                }
+                try {
+                    val failure = parseRusticReply(
+                        session.remote.call {
+                            session.service().prune(EMPTY_REQUEST, channel?.shared)
+                        }
+                    )
+                    if (failure != null) {
+                        return@withContext Result.failure(session.remote.error(failure))
+                    }
 
-            Result.success(removedIcons)
-        } catch (t: Throwable) {
-            AppLog.e(TAG, "prune failed", t)
-            Result.failure(t)
+                    Result.success(removedIcons)
+                } finally {
+                    ticker?.cancel()
+                    pump?.cancel()
+                    // 同备份 / 恢复：收尾全量补读，保证最后阶段不会因漏轮询停在旧值
+                    runCatching { channel?.drainAll(deliver) }
+                    channel?.close()
+                }
+            } catch (t: Throwable) {
+                AppLog.e(TAG, "prune failed", t)
+                Result.failure(t)
+            }
         }
-    }
 
     /**
      * 回收「备份已经删光、但 `包名:icon` 还留着」的孤儿图标快照。
@@ -464,7 +510,12 @@ internal class RusticWriterGateway(
             if (!response.ok) {
                 return@withContext Result.failure(
                     session.remote.error(
-                        failureOf(response.error, response.reason, "清理孤立图标失败")
+                        failureOf(
+                            response.error,
+                            response.reason,
+                            "清理孤立图标失败",
+                            response.path
+                        )
                     )
                 )
             }
@@ -485,7 +536,12 @@ internal class RusticWriterGateway(
             } else {
                 Result.failure(
                     session.remote.error(
-                        failureOf(response.error, response.reason, "估算可回收空间失败")
+                        failureOf(
+                            response.error,
+                            response.reason,
+                            "估算可回收空间失败",
+                            response.path
+                        )
                     )
                 )
             }
@@ -516,5 +572,53 @@ internal class RusticWriterGateway(
                 AppLog.w(TAG, "copySelfApk 失败（不影响备份主流程）：${result.err.joinToString()}")
             }
         }.onFailure { AppLog.w(TAG, "copySelfApk 失败（不影响备份主流程）", it) }
+    }
+}
+
+/**
+ * 整理远程仓库时的上传网速：Rust 每写完一个文件报一次累计字节和单文件速度，
+ * 按最近 [WINDOW_MS] 的增量算平均速度，窗口还没铺开时用单文件速度兜底。
+ */
+private class PruneUploadTracker {
+
+    /** 当前阶段名；界面靠它决定要不要显示网速。 */
+    @Volatile
+    var stage: String = ""
+
+    private val samples = ArrayDeque<Pair<Long, Long>>()
+    private var latest = 0L
+    private var lastWriteRate = 0L
+
+    @Synchronized
+    fun onBytes(bytes: Long, writeRate: Long) {
+        val now = SystemClock.elapsedRealtime()
+        samples.addLast(now to bytes)
+        trim(now)
+        latest = bytes
+        if (writeRate > 0) lastWriteRate = writeRate
+    }
+
+    /** 当前上传速度（字节/秒）；还没上传过是 0。 */
+    @Synchronized
+    fun speed(now: Long): Long {
+        trim(now)
+        val first = samples.firstOrNull() ?: return lastWriteRate
+        val elapsed = now - first.first
+        if (elapsed < MIN_ELAPSED_MS) return lastWriteRate
+        val delta = latest - first.second
+        return if (delta > 0) delta * 1000 / elapsed else lastWriteRate
+    }
+
+    @Synchronized
+    fun latestBytes(): Long = latest
+
+    /** 只留窗口内的样本，多留一条窗口前的当基准。 */
+    private fun trim(now: Long) {
+        while (samples.size >= 2 && now - samples[1].first >= WINDOW_MS) samples.removeFirst()
+    }
+
+    private companion object {
+        const val WINDOW_MS = 5_000L
+        const val MIN_ELAPSED_MS = 1_000L
     }
 }

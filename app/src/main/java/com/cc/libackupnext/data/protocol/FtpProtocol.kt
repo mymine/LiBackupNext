@@ -7,12 +7,8 @@ import com.cc.libackupnext.data.RemoteRepo
  *
  * 登录方式只有密码一种（匿名时用户名留空），表单不出「认证方式」下拉。
  *
- * 两个坑：
- * 1. 证书校验只认 backend 自己的 no_check_certificate（rclone backend/ftp 的
- *    tlsConfig() 读 f.opt.SkipVerifyTLSCert），不读全局 fs.Config.InsecureSkipVerify。
- *    所以不能照抄 WebDAV 的 insecure 键 —— 那个会被 Rust 剥成 RC 顶层参数，对 FTP 无效。
- * 2. 并发必须压住：rustic 按核数并发传 pack，FTP 每个并发要一条控制连接 + 一条数据连接，
- *    vsftpd / IIS / 群晖默认都限单 IP 5 条左右，超了报 421。默认 2 条，表单里可调。
+ * 证书校验只认 backend 自己的 no_check_certificate（rclone ftp 读 SkipVerifyTLSCert），
+ * 不读全局 InsecureSkipVerify；不能照抄 WebDAV 的 insecure（会被 Rust 剥成顶层参数）。
  *
  * 匿名登录靠空用户名兜底成 anonymous，密码可留空。
  */
@@ -26,7 +22,6 @@ object FtpProtocol : RepoProtocol {
     private const val PASS = "password"
     private const val TLS_MODE = "tls_mode"
     private const val NO_CHECK_CERT = "no_check_certificate"
-    private const val CONCURRENCY = "concurrency"
     private const val PLAIN = "plain"
     private const val EXPLICIT = "explicit"
     private const val IMPLICIT = "implicit"
@@ -57,14 +52,6 @@ object FtpProtocol : RepoProtocol {
         if (tls != PLAIN) {
             add(RepoField.Toggle(NO_CHECK_CERT, "允许自签名证书", "跳过 TLS 证书校验"))
         }
-        add(
-            RepoField.Text(
-                id = CONCURRENCY,
-                label = "最大连接数",
-                placeholder = "留空默认为 2",
-                digitsOnly = true
-            )
-        )
     }
 
     override fun rcloneOptions(repo: RemoteRepo): Map<String, String> {
@@ -80,7 +67,6 @@ object FtpProtocol : RepoProtocol {
                 IMPLICIT -> put("tls", "true")
             }
             if (tls != PLAIN && repo.flag(NO_CHECK_CERT)) put(NO_CHECK_CERT, "true")
-            put("concurrency", repo[CONCURRENCY].ifEmpty { "2" })
         }
     }
 

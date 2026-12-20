@@ -16,6 +16,15 @@ object BackendErrors {
     fun isConnectionLost(t: Throwable?): Boolean =
         t is RemoteInterruptedException || t is RemoteServeException
 
+    /**
+     * 这次失败要不要停掉后续批次：断连之外，404 找不到文件 / 其他 4xx 被拒
+     * 后面每笔也只会同样失败。404 不算断连，所以不能只看 [isConnectionLost]。
+     */
+    fun stopsBatch(t: Throwable?): Boolean =
+        isConnectionLost(t) || generateSequence(t) { it.cause }
+            .filterIsInstance<BackendFailureException>()
+            .any { it.reason?.stopsBatch == true }
+
     /** 完整原文，只有认不出原因时才有；UI 据此决定要不要显示「完整错误」。 */
     fun detailOf(t: Throwable?): String? =
         generateSequence(t) { it.cause }
@@ -30,7 +39,8 @@ object BackendErrors {
 open class BackendFailureException(
     message: String,
     val detail: String? = null,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val reason: FailureReason? = null
 ) : IllegalStateException(message, cause)
 
 /**

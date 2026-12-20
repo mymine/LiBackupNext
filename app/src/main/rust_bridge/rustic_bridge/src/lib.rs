@@ -51,6 +51,9 @@ use std::sync::OnceLock;
 /// 单独一个模块，是为了能脱离 Android 用 `cargo test` 验证 seqlock 的可见性。
 pub mod progress_slots;
 
+/// 写 pack 的并发上传层。
+mod parallel_pack;
+
 // ==================== native 崩溃留痕 ====================
 
 /// root 服务传进来的日志目录（filesDir/logs）。panic 时往这里追加 rust-panic.txt。
@@ -385,13 +388,16 @@ fn is_locked(snapshot: &SnapshotFile) -> bool {
     snapshot.delete == DeleteOption::Never
 }
 
-/// 响应里统一的失败字段：成功时两个字段都不出现（`skip_serializing_if`）。
+/// 响应里统一的失败字段：成功时这些字段都不出现（`skip_serializing_if`）。
 #[derive(Serialize)]
 struct WireError {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// 404 找不到的对象路径（远程仓库布局，如 `data/fo/fox…`）；其余原因不写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 impl WireError {
@@ -399,6 +405,7 @@ impl WireError {
         Self {
             error: None,
             reason: None,
+            path: None,
         }
     }
 }
@@ -409,6 +416,7 @@ impl From<Failure> for WireError {
         Self {
             error: Some(failure.message),
             reason,
+            path: failure.path,
         }
     }
 }
@@ -480,6 +488,10 @@ enum Reason {
     Unreachable,
     /// 远程后端拒绝访问（HTTP 401 / 403）
     Auth,
+    /// 远程仓库里找不到需要的对象（HTTP 404）
+    NotFound,
+    /// 远程服务器拒绝了请求（HTTP 4xx，401/403/404 除外）
+    RemoteHttp,
     /// 超时
     Timeout,
     /// 磁盘满
@@ -495,10 +507,27 @@ impl Reason {
             Reason::Password => "password",
             Reason::Unreachable => "unreachable",
             Reason::Auth => "auth",
+            Reason::NotFound => "not_found",
+            Reason::RemoteHttp => "remote_http",
             Reason::Timeout => "timeout",
             Reason::NoSpace => "no_space",
             Reason::CorruptData => "corrupt_data",
         }
+    }
+
+    /// [Reason::wire] 的反向：短路错误文本里带的就是这个值。
+    fn from_wire(wire: &str) -> Option<Self> {
+        Some(match wire {
+            "password" => Reason::Password,
+            "unreachable" => Reason::Unreachable,
+            "auth" => Reason::Auth,
+            "not_found" => Reason::NotFound,
+            "remote_http" => Reason::RemoteHttp,
+            "timeout" => Reason::Timeout,
+            "no_space" => Reason::NoSpace,
+            "corrupt_data" => Reason::CorruptData,
+            _ => return None,
+        })
     }
 
     /// 传输层原因：和 Kotlin 的 `FailureReason.isTransport` 逐字对应。
@@ -506,6 +535,12 @@ impl Reason {
     /// 是正常失败，走原来的响应路径即可。
     fn is_transport(self) -> bool {
         matches!(self, Reason::Unreachable | Reason::Auth | Reason::Timeout)
+    }
+
+    /// 要不要中止当前操作（写中断帧 + 置 cancel）：传输层失败之外，
+    /// 404 / 其他 4xx 也说明继续跑没有意义（缺件 / 被拒），但不算断连。
+    fn aborts_operation(self) -> bool {
+        self.is_transport() || matches!(self, Reason::NotFound | Reason::RemoteHttp)
     }
 }
 
@@ -517,6 +552,8 @@ impl Reason {
 struct Failure {
     message: String,
     reason: Option<Reason>,
+    /// 404 时找不到的对象路径（远程仓库布局）；其余原因恒为 None。
+    path: Option<String>,
 }
 
 impl Failure {
@@ -524,6 +561,7 @@ impl Failure {
         Self {
             message: message.into(),
             reason: None,
+            path: None,
         }
     }
 
@@ -532,6 +570,7 @@ impl Failure {
         Self {
             message: format!("{prefix}{}", self.message),
             reason: self.reason,
+            path: self.path,
         }
     }
 
@@ -770,7 +809,8 @@ fn init_repo(
 ) -> Result<(), Failure> {
     // 本地路径和 remote:/rest:/opendal: 走同一个工厂，不再用文件系统判断仓库是否存在。
     // 建库要写 config / key，远端首次建目录可能慢，按重档给预算。
-    let backends = repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk)?;
+    let backends =
+        repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk, None, false, false)?;
     let repo_opts = repo_options();
     let credentials = Credentials::password(password);
 
@@ -815,7 +855,8 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     // 200 + 空列表，keys/data/index/snapshots 的「列成功 = 存在」全是假阳性，
     // 空目录会被判成缺件。config 在 = 完整仓库，不在 = 空目录（建不建库由主进程定）。
     // 只是读一个 config，算快操作
-    let backends = repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast)?;
+    let backends =
+        repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast, None, false, false)?;
     let repository =
         Repository::new(&repo_options(), &backends)?;
 
@@ -1015,12 +1056,37 @@ fn repo_options() -> RepositoryOptions {
     options
 }
 
+/// 短路错误文本里的标记前缀：`(cancelled:<reason>[:<path>])`。
+/// 生产者见 [cancelled_error_marked]，解析见 [cancelled_classification]。
+const CANCELLED_MARKER: &str = "(cancelled:";
+
 /// cancel 之后的短路错误：文本带 rest 请求特征，`classify_error` 会归成 Unreachable，
 /// 所以即使中断帧没赶上、由 JNI 的响应路径先返回，主进程仍按断连处理。
+///
+/// 只给没有可复用分类的场景用（整理取消估算）；[ErrorReportingBackend] 已经报过
+/// 失败时改用 [cancelled_error_marked]。
 fn cancelled_error() -> Box<rustic_core::RusticError> {
     rustic_core::RusticError::new(
         rustic_core::ErrorKind::Other,
         "error sending request for url (cancelled)",
+    )
+}
+
+/// 带首个失败分类的短路错误。
+///
+/// 并发的在途线程拿到短路错误时，rayon 最终上抛的可能是它而不是最初那个 404；
+/// 不带上分类，`classify_error` 只能按文本兜底成 Unreachable，UI 就会把
+/// 「仓库里找不到文件」显示成「连接中断」。原因和路径编码进文本标记里，
+/// 由 [cancelled_classification] 解析。
+fn cancelled_error_marked(classified: &Classified) -> Box<rustic_core::RusticError> {
+    let reason = classified.reason.wire();
+    let body = match classified.path.as_deref() {
+        Some(path) => format!("{reason}:{path}"),
+        None => reason.to_string(),
+    };
+    rustic_core::RusticError::new(
+        rustic_core::ErrorKind::Other,
+        format!("error sending request for url {CANCELLED_MARKER}{body})"),
     )
 }
 
@@ -1113,6 +1179,9 @@ struct ErrorReportingBackend {
     reported: AtomicBool,
     /// 报过之后所有读写直接失败，让 archiver 快速收尾。
     cancel: AtomicBool,
+    /// 首个被分类的失败（在置 cancel 之前存下）：短路错误要带着它，
+    /// 否则最终上抛的短路错误会丢掉 404 的路径和原因。
+    first_failure: Mutex<Option<Classified>>,
 }
 
 impl ErrorReportingBackend {
@@ -1122,11 +1191,24 @@ impl ErrorReportingBackend {
             policy,
             reported: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            first_failure: Mutex::new(None),
         }
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// 短路错误：已经报过失败时带上首个失败的原因 / 路径。
+    fn cancelled(&self) -> Box<rustic_core::RusticError> {
+        let first = self
+            .first_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match first.as_ref() {
+            Some(classified) => cancelled_error_marked(classified),
+            None => cancelled_error(),
+        }
     }
 
     /// 一次操作 + 重试，所有读写都从这里过。`what` 只进日志；
@@ -1137,7 +1219,7 @@ impl ErrorReportingBackend {
         mut op: impl FnMut() -> rustic_core::RusticResult<T>,
     ) -> rustic_core::RusticResult<T> {
         if self.is_cancelled() {
-            return Err(cancelled_error());
+            return Err(self.cancelled());
         }
         let started = Instant::now();
         let mut delay = self.policy.initial;
@@ -1179,17 +1261,20 @@ impl ErrorReportingBackend {
 
     /// 认不出来的错误（密码错 / 数据损坏 / 磁盘满）不上报、不取消：它们是正常失败。
     fn report(&self, error: &rustic_core::RusticError) {
-        let reason = match classify_error(error) {
-            Some(reason) if reason.is_transport() => reason,
+        let classified = match classify_error(error) {
+            Some(classified) if classified.reason.aborts_operation() => classified,
             _ => return,
         };
+        let reason = classified.reason;
         // 抢报告权：并发的在途请求会同时失败，只有第一个写帧
         if self.reported.swap(true, Ordering::SeqCst) {
             return;
         }
+        // 短路错误要复用这份分类，必须在置 cancel 之前存下
+        *self.first_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(classified);
         // 这是整条链路上唯一会留下原始错误的地方：置 cancel 之后所有请求都被短路成
         // "error sending request for url (cancelled)"，从那一刻起就再也看不出是谁先断的。
-        rust_log(5, &format!("远程仓库断开（{reason:?}）：{error}"));
+        rust_log(5, &format!("远程仓库失败（{reason:?}）：{error}"));
         // 缓存的 Repository 握着这个实例，cancel 永不复位，先清掉。
         clear_repo_cache();
         invalidate_indexed_repo();
@@ -1285,6 +1370,191 @@ impl WriteBackend for ErrorReportingBackend {
         cacheable: bool,
     ) -> rustic_core::RusticResult<()> {
         self.run("remove", || self.inner.remove(tpe, id, cacheable))
+    }
+}
+
+/// 估算取消代数：每开始一次整理就 +1。
+///
+/// 估算在开始时捕获它，后端每笔读写都比对；对不上就立刻报错退出（见 [CancelBackend]）。
+/// 用代数而不是布尔位：不用登记 / 注销在跑的估算，也不会把整理之后新发起的估算一起取消。
+static PRUNE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 估算专用的取消层。
+///
+/// 估算的仓库是单独开的（不走 `OPEN_INDEXED` 缓存），所以这层只拦估算自己的读写，
+/// 不会误伤整理。取消时不走 [ErrorReportingBackend]：既不报断连帧，也不清缓存。
+struct CancelBackend {
+    inner: Arc<dyn WriteBackend>,
+    /// 创建时捕获的 [PRUNE_GENERATION]。
+    generation: u64,
+}
+
+impl CancelBackend {
+    fn new(inner: Arc<dyn WriteBackend>, generation: u64) -> Self {
+        Self { inner, generation }
+    }
+
+    fn check(&self) -> rustic_core::RusticResult<()> {
+        if PRUNE_GENERATION.load(Ordering::SeqCst) != self.generation {
+            return Err(cancelled_error());
+        }
+        Ok(())
+    }
+}
+
+impl ReadBackend for CancelBackend {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
+        self.check()?;
+        self.inner.list_with_size(tpe)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<Bytes> {
+        self.check()?;
+        self.inner.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> rustic_core::RusticResult<Bytes> {
+        self.check()?;
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+
+    fn list(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<Id>> {
+        self.check()?;
+        self.inner.list(tpe)
+    }
+
+    fn needs_warm_up(&self) -> bool {
+        self.inner.needs_warm_up()
+    }
+
+    fn warm_up(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.warm_up(tpe, id)
+    }
+}
+
+impl WriteBackend for CancelBackend {
+    fn create(&self) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.create()
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.write_bytes(tpe, id, cacheable, content)
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.remove(tpe, id, cacheable)
+    }
+}
+
+/// 整理仓库上传字节计数槽（Kotlin 侧 `PruneStage.TRANSFER_KEY` 必须一致）。
+const PRUNE_UPLOAD_STAGE: &str = "@upload";
+
+/// 本次整理已上传的字节数，开始时清零。
+static PRUNE_UPLOADED: AtomicU64 = AtomicU64::new(0);
+
+/// 整理远程仓库专用：每成功写完一个文件累加字节，写进上传槽供主进程算网速。
+/// 包在 [ErrorReportingBackend] 外层，重试成功才计一次。
+struct UploadCountingBackend {
+    inner: Arc<dyn WriteBackend>,
+}
+
+impl UploadCountingBackend {
+    fn new(inner: Arc<dyn WriteBackend>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ReadBackend for UploadCountingBackend {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
+        self.inner.list_with_size(tpe)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> rustic_core::RusticResult<Bytes> {
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+
+    fn list(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<Id>> {
+        self.inner.list(tpe)
+    }
+
+    fn needs_warm_up(&self) -> bool {
+        self.inner.needs_warm_up()
+    }
+
+    fn warm_up(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<()> {
+        self.inner.warm_up(tpe, id)
+    }
+}
+
+impl WriteBackend for UploadCountingBackend {
+    fn create(&self) -> rustic_core::RusticResult<()> {
+        self.inner.create()
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> rustic_core::RusticResult<()> {
+        let size = content.size() as u64;
+        let started = Instant::now();
+        self.inner.write_bytes(tpe, id, cacheable, content)?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        // 单文件平均速度：主进程窗口还没铺开时兜底
+        let speed = if elapsed_ms > 0 { size * 1000 / elapsed_ms } else { 0 };
+        let total = PRUNE_UPLOADED.fetch_add(size, Ordering::Relaxed) + size;
+        clean_progress(|ctx| ctx.set_transferred(PRUNE_UPLOAD_STAGE, total, speed));
+        Ok(())
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> rustic_core::RusticResult<()> {
+        self.inner.remove(tpe, id, cacheable)
     }
 }
 
@@ -2141,42 +2411,46 @@ impl WriteBackend for PackCachingBackend {
 
 // ==================== pariter 在飞窗口 ====================
 //
-// 窗口按**元素个数**算，同一个默认值同时作用于块流（元素约 1MB）和包流（元素是一整个包，
-// 32–45MB，见 rustic_core `blob/packer.rs` 的 `Actor`）。256 在块流上只是几百 MB 的上限，
-// 在包流上却是十几 GB —— 远程上传慢时缓冲必定被填满，表现就是「整份备份先读进内存，
-// 再随上传逐个释放」。本地写盘跟得上，深窗口换的是吞吐，所以只能按地点分开给。
+// 窗口按**元素个数**算，同时作用于块流（元素约 1MB）和包流（一整个包 32–45MB，
+// 见 rustic_core `blob/packer.rs` 的 `Actor`）。包流在飞数恒为 `2R + 5`，`WINDOW`
+// 只作用于压缩段的 `parallel_map`（元素是分块）。本地与远程统一用浅窗口：
+// 实测 256/256 = 10:31 / 峰值 1.7GB，0/32 = 8:35 / 稳态 ~450MB。
+const READAHEAD: usize = 0;
+const WINDOW: usize = 32;
 
-/// 本地仓库：读盘和写盘同量级，深窗口把上游读文件的等待藏在并发里。
-const LOCAL_READAHEAD: usize = 256;
-const LOCAL_WINDOW: usize = 256;
+/// 私有选项：解析后摘掉，不透传给 rustic_backend。
+const OPT_UPLOAD_PARALLEL: &str = "upload_parallel";
 
-/// 远程仓库：块流排 32 条喂满 8 路压缩，包流不预取。
-///
-/// 包流在飞个数由 `Actor` 的三段 `readahead_scoped` 决定，恒为 `2R + 5`：每段 `bounded(R)`，
-/// worker 阻塞在 send 时还压着一个，再加上正在算 PackId 和正在上传的各一个。上传是瓶颈
-/// 而打包远快于它，队列必定填满并全程保持满，所以 R 给 0，剩下 5 个包是这条链的下限。
-/// `REMOTE_WINDOW` 管不到包流，它只作用于压缩那段的 `parallel_map`（元素是分块）。
-const REMOTE_READAHEAD: usize = 0;
-const REMOTE_WINDOW: usize = 32;
+/// 上限 8：每个在飞 pack 32~45MB，再多内存扛不住。
+const MAX_UPLOAD_PARALLEL: usize = 8;
+
+/// 取走并夹到上限；缺省 / 非法按 1（串行）。
+fn take_upload_parallel(options: &mut BTreeMap<String, String>) -> usize {
+    options
+        .remove(OPT_UPLOAD_PARALLEL)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(1, |n| n.clamp(1, MAX_UPLOAD_PARALLEL))
+}
 
 /// 交给 rustic_backend 现成的 RestBackend。自定义 option 不会透传给后端。
 /// 本地路径走 [LocalWriteBackend]，其余前缀（rest: / opendal:）照旧由 rustic_backend 分派。
 ///
 /// `remote:` 是本项目的逻辑前缀（不含端口和凭据）：先让 librclone 起一个只监听
 /// 127.0.0.1 的 restic 服务，再换成 `rest:<url>`。
+/// `allow_parallel` 只给备份和整理仓库开：在错误上报层外包一层并发上传，其余串行。
 fn repository_backends(
     location: &str,
     options: &BTreeMap<String, String>,
     budget: Budget,
+    cancel_generation: Option<u64>,
+    count_upload: bool,
+    allow_parallel: bool,
 ) -> Result<RepositoryBackends, Failure> {
-    // 必须在流水线构造前设置（窗口在构造时被读走）；这里是唯一同时知道本地/远程的地方。
-    let remote = location.starts_with("remote:");
-    pariter::set_defaults(
-        if remote { REMOTE_READAHEAD } else { LOCAL_READAHEAD },
-        if remote { REMOTE_WINDOW } else { LOCAL_WINDOW },
-    );
+    // 必须在流水线构造前设置（窗口在构造时被读走）。
+    pariter::set_defaults(READAHEAD, WINDOW);
 
     let mut backend_options = options.clone();
+    let parallel = take_upload_parallel(&mut backend_options);
     let effective = effective_location(location, &mut backend_options)?;
 
     // 本地仓库换成自己的写后端：读写仍然全交给 rustic 的 LocalBackend，只把写文件前
@@ -2185,6 +2459,7 @@ fn repository_backends(
     if let Some(path) = local_path(&effective) {
         let backend = LocalWriteBackend::new(path, backend_options)?;
         let inner: Arc<dyn WriteBackend> = Arc::new(backend);
+        let inner = wrap_cancel(inner, cancel_generation);
         // 预取线程要自己发请求，把底层后端留一份给窗口缓存（见 WindowCache::prefetch）
         DATA_WINDOWS.attach(inner.clone());
         return Ok(RepositoryBackends::new(
@@ -2197,22 +2472,51 @@ fn repository_backends(
 
     // 只有远程仓库需要「错误一产生就送达」：本地仓库没有连接可断，
     // 包一层只是多一次间接调用。repo_hot 原样透传，不改写冷热分层语义。
-    let inner: Arc<dyn WriteBackend> = if location.starts_with("remote:") {
-        Arc::new(ErrorReportingBackend::new(
+    let remote = location.starts_with("remote:");
+    let chain: Arc<dyn WriteBackend> = if remote {
+        let reporting: Arc<dyn WriteBackend> = Arc::new(ErrorReportingBackend::new(
             backends.repository(),
             RetryPolicy::of(budget),
-        ))
+        ));
+        // 整理仓库才计上传字节：在错误上报层外层，重试成功只计一次
+        if count_upload {
+            Arc::new(UploadCountingBackend::new(reporting))
+        } else {
+            reporting
+        }
     } else {
         backends.repository()
+    };
+    // 取消层放在错误上报层外面：取消是主动退出，不该被当成断连去写帧 / 清缓存。
+    // 并发层只包写路径；预取窗口挂它下面那层，否则全局窗口槽会一直握着 worker。
+    let base = wrap_cancel(chain.clone(), cancel_generation);
+    let inner = if remote && allow_parallel && parallel > 1 {
+        wrap_cancel(
+            Arc::new(parallel_pack::ParallelPackBackend::new(chain, parallel)),
+            cancel_generation,
+        )
+    } else {
+        base.clone()
     };
 
     // 整包缓存永远在最外层：它自己不产生 IO，只是把目录遍历时的分片读换成一次整包读，
     // 真正的读还是由下面这层发出去的（所以整包那次同样有超时、重试和断连上报）。
-    DATA_WINDOWS.attach(inner.clone());
+    DATA_WINDOWS.attach(base);
     Ok(RepositoryBackends::new(
         Arc::new(PackCachingBackend::new(inner)),
         backends.repo_hot(),
     ))
+}
+
+/// 需要取消能力（估算）时把底层后端包进 [CancelBackend]；其余操作原样返回。
+fn wrap_cancel(
+    inner: Arc<dyn WriteBackend>,
+    cancel_generation: Option<u64>,
+) -> Arc<dyn WriteBackend> {
+    match cancel_generation {
+        Some(generation) => Arc::new(CancelBackend::new(inner, generation)),
+        None => inner,
+    }
 }
 
 /// 远程仓库把 `remote:` 换成 `rest:{rest_url}`（rest_url 由主进程向
@@ -2285,16 +2589,45 @@ fn with_budget(
     options
 }
 
-/// 打开仓库（不需要索引，列表/改备注都够用）。
+/// 打开仓库（不需要索引，列表 / 改备注 / 整理 / 估算都够用）。
 ///
-/// 走 `new_with_progress`：备份时 rustic 内部的字节进度会经 [BridgeProgressBars]
-/// 写进共享内存。列表 / prune / check 这些操作没有挂进度端，emit 会静默跳过。
+/// 走 `new_with_progress`：rustic 内部的进度回调会经 [BridgeProgressBars] 写进共享内存。
+/// 只有当前操作装了进度端（备份 / 恢复 / 整理）才会写；没装或 stage 不在本次槽清单里，
+/// 写入会被静默丢弃。
+///
+/// 缓存槽（[OPEN_REPO] / [OPEN_INDEXED] / [OPEN_BACKUP]）和独立开库的操作
+/// （[prune_repo] / [prune_estimate]）都走这一个函数；`cancel_generation` 只有估算传
+/// `Some`，其余传 `None`。
 fn open_repo(
     config: &RepoConfig,
     budget: Budget,
+    cancel_generation: Option<u64>,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
-    let backends =
-        repository_backends(&config.path, &with_budget(&config.options, budget), budget)?;
+    open_repo_inner(config, budget, cancel_generation, false, false)
+}
+
+/// 整理仓库专用：远程上传计数 + pack 并发上传（repack 会写新 pack）。
+fn open_prune_repo(
+    config: &RepoConfig,
+) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
+    open_repo_inner(config, Budget::Bulk, None, true, true)
+}
+
+fn open_repo_inner(
+    config: &RepoConfig,
+    budget: Budget,
+    cancel_generation: Option<u64>,
+    count_upload: bool,
+    allow_parallel: bool,
+) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
+    let backends = repository_backends(
+        &config.path,
+        &with_budget(&config.options, budget),
+        budget,
+        cancel_generation,
+        count_upload,
+        allow_parallel,
+    )?;
 
     let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)?
         .open(&Credentials::password(&config.password))?;
@@ -2310,32 +2643,41 @@ const REPO_CACHE_IDLE: Duration = Duration::from_secs(600);
 /// 仓库内容变了不会从这里读到旧数据 —— 各层缓存由调用方在写操作后主动失效。
 struct RepoSlot<T> {
     inner: Mutex<Option<SlotEntry<T>>>,
+    /// 每次 [Self::clear] 递增：在途的打开结果代数对不上就不再写回。
+    generation: AtomicU64,
 }
 
 struct SlotEntry<T> {
     key: String,
     repo: Arc<T>,
     last_used: Instant,
+    generation: u64,
 }
 
 impl<T> RepoSlot<T> {
     const fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            generation: AtomicU64::new(0),
         }
     }
 
     /// 丢掉缓存：仓库内容变了 / 换仓库 / 备份失败时调。
+    /// 可能被持锁线程调用（`report()` 在 `open()` 里清），只推代数 + `try_lock`，不阻塞。
     fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.inner.try_lock() {
             *guard = None;
         }
     }
 
-    /// 在已持有的锁上查缓存：命中就刷新时间并返回，否则顺手清掉过期条目。
-    fn take(guard: &mut Option<SlotEntry<T>>, key: &str) -> Option<Arc<T>> {
+    /// 在已持有的锁上查缓存：命中也要求代数未变，否则清掉。
+    fn take(guard: &mut Option<SlotEntry<T>>, key: &str, generation: u64) -> Option<Arc<T>> {
         if let Some(entry) = guard.as_mut() {
-            if entry.key == key && entry.last_used.elapsed() < REPO_CACHE_IDLE {
+            if entry.generation == generation
+                && entry.key == key
+                && entry.last_used.elapsed() < REPO_CACHE_IDLE
+            {
                 entry.last_used = Instant::now();
                 return Some(entry.repo.clone());
             }
@@ -2344,26 +2686,36 @@ impl<T> RepoSlot<T> {
         None
     }
 
+    /// 写回缓存：打开期间被 `clear()` 过（代数变了）就不写。
+    fn store(&self, guard: &mut Option<SlotEntry<T>>, key: String, repo: &Arc<T>, generation: u64) {
+        if self.generation.load(Ordering::SeqCst) == generation {
+            *guard = Some(SlotEntry {
+                key,
+                repo: repo.clone(),
+                last_used: Instant::now(),
+                generation,
+            });
+        }
+    }
+
     /// 命中缓存直接复用；未命中时**在锁外**打开仓库再写回。
     fn get_or_open(
         &self,
         key: String,
         open: impl FnOnce() -> Result<Arc<T>, Failure>,
     ) -> Result<Arc<T>, Failure> {
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(repo) = Self::take(&mut guard, &key) {
+        let generation = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = self.generation.load(Ordering::SeqCst);
+            if let Some(repo) = Self::take(&mut guard, &key, generation) {
                 return Ok(repo);
             }
-        }
+            generation
+        };
 
         let repo = open()?;
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(SlotEntry {
-                key,
-                repo: repo.clone(),
-                last_used: Instant::now(),
-            });
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.store(&mut guard, key, &repo, generation);
         Ok(repo)
     }
 
@@ -2374,16 +2726,13 @@ impl<T> RepoSlot<T> {
         open: impl FnOnce() -> Result<Arc<T>, Failure>,
     ) -> Result<Arc<T>, Failure> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(repo) = Self::take(&mut guard, &key) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if let Some(repo) = Self::take(&mut guard, &key, generation) {
             return Ok(repo);
         }
 
         let repo = open()?;
-        *guard = Some(SlotEntry {
-            key,
-            repo: repo.clone(),
-            last_used: Instant::now(),
-        });
+        self.store(&mut guard, key, &repo, generation);
         Ok(repo)
     }
 }
@@ -2401,7 +2750,7 @@ fn clear_repo_cache() {
 fn open_repo_cached() -> Result<Arc<Repository<rustic_core::OpenStatus>>, Failure> {
     let config = repo_config()?;
     let key = repo_key(&config);
-    OPEN_REPO.get_or_open(key, || Ok(Arc::new(open_repo(&config, Budget::Fast)?)))
+    OPEN_REPO.get_or_open(key, || Ok(Arc::new(open_repo(&config, Budget::Fast, None)?)))
 }
 
 /// 缓存里只留 UI 真用到的字段。
@@ -2783,7 +3132,7 @@ fn open_indexed_repo_cached() -> Result<Arc<Repository<rustic_core::IndexedFullS
     // 不能用 [open_repo_cached] 那份：它是 `Budget::Fast`，恢复必须 `Budget::Bulk`。
     // 预算跟着仓库走，混用等于把恢复的超时降级。
     OPEN_INDEXED.get_or_open_serialized(key, || {
-        Ok(Arc::new(open_repo(&config, Budget::Bulk)?.to_indexed()?))
+        Ok(Arc::new(open_repo(&config, Budget::Bulk, None)?.to_indexed()?))
     })
 }
 
@@ -2834,11 +3183,13 @@ fn open_backup_repo_cached(
     OPEN_BACKUP.get_or_open(key, || open_backup_repo(&config))
 }
 
-/// 打开带 id 索引的仓库（备份用）：和 [open_repo] 一样开仓库，只多一步 `to_indexed_ids`。
+/// 备份用：和 [open_repo] 一样，只多 `to_indexed_ids` 与 pack 并发上传。
 fn open_backup_repo(
     config: &RepoConfig,
 ) -> Result<Arc<Repository<rustic_core::IndexedIdsStatus>>, Failure> {
-    Ok(Arc::new(open_repo(config, Budget::Bulk)?.to_indexed_ids()?))
+    Ok(Arc::new(
+        open_repo_inner(config, Budget::Bulk, None, false, true)?.to_indexed_ids()?,
+    ))
 }
 
 /// 只回跳过几条、不回 id：几百个 id 会撑爆 64KB 的帧，上层只要知道有没有东西被留下。
@@ -3320,6 +3671,8 @@ struct CleanupResponse {
 /// 图标快照不属于任何一次备份（它没有时间戳分组），所以按备份删的时候碰不到它；
 /// 应用的所有备份都删光之后，这个图标就变成了仓库里的垃圾，需要单独回收。
 fn clean_orphan_icons() -> Result<u32, Failure> {
+    // 整理仓库的第一步：先把可能还在跑的估算取消掉（估算自己开着仓库读索引 / 快照树）
+    PRUNE_GENERATION.fetch_add(1, Ordering::SeqCst);
     let _gate = enter_write_gate();
 
     // 和 prune 同属「整理仓库」，按重档给预算；快照列表直接用内存缓存
@@ -3428,6 +3781,10 @@ fn prune_options() -> PruneOptions {
 }
 
 fn prune_repo() -> Result<(), Failure> {
+    // 先取消可能还在跑的估算（正常情况下 clean_orphan_icons 已经取消过一次，这里兜底）
+    PRUNE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    // 上传计数归零
+    PRUNE_UPLOADED.store(0, Ordering::SeqCst);
     let _gate = enter_write_gate();
 
     // 整理会重写 pack 和索引，缓存必须作废
@@ -3435,7 +3792,11 @@ fn prune_repo() -> Result<(), Failure> {
     invalidate_backup_repo();
     invalidate_snapshot_cache();
 
-    let repository = open_indexed_repo_cached()?;
+    // 自己开一份仓库，不走 OPEN_INDEXED：入口刚清过缓存，命中必然 miss，开完就丢；
+    // 且 prune_plan 自己会重读索引，to_indexed() 那遍索引白读（远程 ~1.6s），
+    // 还会占着缓存槽的串行锁，和恢复 / 预热 / 估算互相等。
+    let config = repo_config()?;
+    let repository = open_prune_repo(&config)?;
 
     let options = prune_options();
 
@@ -3456,9 +3817,15 @@ fn prune_repo() -> Result<(), Failure> {
 /// 只算不删：估算这次整理能回收多少字节。
 ///
 /// 算法：整包删除的字节 + 重打包时被丢弃的未使用字节 + 无引用的包文件。
+///
+/// 自己开一份仓库（不走 `OPEN_INDEXED` 缓存），有三个原因：
+/// - 整理一开始要能取消它：后端包了 [CancelBackend]，共用缓存的仓库就分不清哪笔读写是估算的；
+/// - 不占缓存槽的串行锁，点「开始整理」不会被估算正在做的读索引卡住；
+/// - `prune_plan` 本来就自己重新读一遍索引，不需要 `to_indexed()`。
 fn prune_estimate() -> Result<u64, Failure> {
-    // 只算不删，可以放心复用缓存（估算和真正整理之间通常只隔几秒）
-    let repository = open_indexed_repo_cached()?;
+    let generation = PRUNE_GENERATION.load(Ordering::SeqCst);
+    let config = repo_config()?;
+    let repository = open_repo(&config, Budget::Bulk, Some(generation))?;
 
     let options = prune_options();
     let plan = repository
@@ -5010,6 +5377,20 @@ impl ProgressCtx {
             board.set_progress(stage, total, current);
         }
     }
+
+    /// 上传字节累计（整理远程仓库专用）。
+    fn set_transferred(&self, stage: &str, transferred: u64, speed: u64) {
+        if let Some(board) = &self.board {
+            board.set_transferred(stage, transferred, speed);
+        }
+    }
+
+    /// 当前槽清单里认不认得这个 stage。
+    fn has_stage(&self, stage: &str) -> bool {
+        self.board
+            .as_ref()
+            .is_some_and(|board| board.has_stage(stage))
+    }
 }
 
 // ==================== rustic 字节进度 ====================
@@ -5189,13 +5570,137 @@ impl BytesProgress {
 struct BridgeProgressBars;
 
 impl ProgressBars for BridgeProgressBars {
-    fn progress(&self, progress_type: ProgressType, _prefix: &str) -> Progress {
-        match progress_type {
-            // 只有字节进度值得上报。Spinner / Counter 是索引文件和收尾用的，
-            // 对用户没意义，而且频率高，写进环形缓冲只会把真正的进度挤掉。
-            ProgressType::Bytes => Progress::new(BytesProgress::default()),
-            _ => Progress::hidden(),
+    fn progress(&self, progress_type: ProgressType, prefix: &str) -> Progress {
+        Progress::new(BridgeProgress::new(progress_type, prefix))
+    }
+}
+
+/// rustic 内部每调一次 `progress_*()` 就建一条。
+///
+/// 三类进度都接，stage 名直接用 rustic 的前缀；前缀为空时等 `set_title` 补上
+/// （rustic 的 `to_indexed()` 就是 `progress_counter("")` + `set_title("reading index...")`）。
+/// 只有本次安装的槽清单（[`progress_slots::SlotBoard`] 的白名单）里的 stage 才会写进共享内存：
+/// - 备份 / 恢复的槽清单是快照类型，rustic 内部的计数 / 转圈前缀
+///   （`"reading snapshots..."` 等）对不上，自动丢弃，不影响原来的步骤表；
+/// - 整理仓库的槽清单是 Kotlin 侧 `PruneStage` 那几条前缀，快照类型对不上，不会串进备份步骤。
+///
+/// 字节进度是个历史特例：备份的字节前缀是 `"backing up..."`，不是步骤名，步骤名由
+/// Kotlin 写进 `CURRENT_STAGE`，所以前缀不在白名单里时回退到 `current_stage()`。
+#[derive(Debug)]
+struct BridgeProgress {
+    kind: ProgressType,
+    /// 槽里的 stage 名：创建时的前缀；前缀为空时由 `set_title` 填。
+    stage: Mutex<String>,
+    total: AtomicU64,
+    current: AtomicU64,
+    last_emit_ms: AtomicU64,
+}
+
+impl BridgeProgress {
+    fn new(kind: ProgressType, prefix: &str) -> Self {
+        let progress = Self {
+            kind,
+            stage: Mutex::new(prefix.to_string()),
+            total: AtomicU64::new(0),
+            current: AtomicU64::new(0),
+            last_emit_ms: AtomicU64::new(0),
+        };
+        // 白名单里的阶段一创建就先落一条 running：转圈类阶段（只有 finish，没有数值）
+        // 也能让读端知道已经走到这一步。
+        progress.announce();
+        progress
+    }
+
+    /// 当前槽里的 stage 名（前缀为空时可能还是空的，等 `set_title` 填）。
+    fn stage_name(&self) -> String {
+        self.stage.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// 新阶段开始：写一条 total / current 都是 0 的 running（只写白名单里的阶段）。
+    fn announce(&self) {
+        let stage = self.stage_name();
+        if stage.is_empty() {
+            return;
         }
+        let ctx = active_or_detached_progress();
+        if !ctx.has_stage(&stage) {
+            return;
+        }
+        ctx.set_progress(&stage, 0, 0);
+    }
+
+    fn emit(&self, force: bool) {
+        let now = elapsed_ms();
+        if !force {
+            let last = self.last_emit_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < PROGRESS_THROTTLE_MS {
+                return;
+            }
+        }
+        self.last_emit_ms.store(now, Ordering::Relaxed);
+
+        let Ok(guard) = ACTIVE_PROGRESS.lock() else {
+            return;
+        };
+        let Some(ctx) = guard.as_ref() else {
+            return;
+        };
+        let stage = self.stage.lock().map(|g| g.clone()).unwrap_or_default();
+        let target = if matches!(self.kind, ProgressType::Bytes) && !ctx.has_stage(&stage) {
+            // 备份 / 恢复的字节前缀不是槽名，步骤名由 CURRENT_STAGE 给出
+            current_stage()
+        } else if ctx.has_stage(&stage) {
+            stage
+        } else {
+            // 不在本次槽清单里的计数 / 转圈：直接丢弃，不写共享内存
+            return;
+        };
+        if target.is_empty() {
+            return;
+        }
+        ctx.set_progress(
+            &target,
+            self.total.load(Ordering::Relaxed),
+            self.current.load(Ordering::Relaxed),
+        );
+    }
+}
+
+impl RusticProgress for BridgeProgress {
+    /// 必须返回 false：`archiver` 里只有 `!p.is_hidden()` 才会去扫描源目录
+    /// 拿总字节数，返回 true 就永远没有分母。
+    fn is_hidden(&self) -> bool {
+        false
+    }
+
+    fn set_length(&self, len: u64) {
+        self.total.store(len, Ordering::Relaxed);
+        self.emit(true);
+    }
+
+    fn set_title(&self, title: &str) {
+        if title.is_empty() {
+            return;
+        }
+        let Ok(mut stage) = self.stage.lock() else {
+            return;
+        };
+        // 前缀已经给了 stage 的（备份的 "backing up..." 等）不被标题覆盖
+        if !stage.is_empty() {
+            return;
+        }
+        stage.push_str(title);
+        drop(stage);
+        self.announce();
+    }
+
+    fn inc(&self, inc: u64) {
+        self.current.fetch_add(inc, Ordering::Relaxed);
+        self.emit(false);
+    }
+
+    fn finish(&self) {
+        self.emit(true);
     }
 }
 
@@ -5269,40 +5774,59 @@ fn write_json<T: Serialize>(ptr: *mut u8, capacity: usize, value: &T) {
 
 // ==================== 失败原因判定 ====================
 
+/// 判定结果：原因 + 404 时找不到的对象路径。
+struct Classified {
+    reason: Reason,
+    path: Option<String>,
+}
+
+impl Classified {
+    fn new(reason: Reason) -> Self {
+        Self { reason, path: None }
+    }
+
+    fn with_path(reason: Reason, path: Option<String>) -> Self {
+        Self { reason, path }
+    }
+}
+
 /// 失败原因的唯一判定点（只有这里能看 error_code / io 类型 / source 链）。
 ///
-/// 顺序：官方 error_code → reqwest（在 io 外层，先判才能拿到 401/403）→
+/// 顺序：官方 error_code → reqwest（在 io 外层，先判才能拿到状态码）→
 /// io kind → 文本兜底。认不出来返回 None，让主进程显示原文，不瞎猜。
-fn classify_error(error: &rustic_core::RusticError) -> Option<Reason> {
+fn classify_error(error: &rustic_core::RusticError) -> Option<Classified> {
+    let text = error.to_string();
+    // 短路错误本身没有状态码，原因和路径在文本标记里（见 [cancelled_error_marked]）
+    if let Some(classified) = cancelled_classification(&text) {
+        return Some(classified);
+    }
     if error.is_incorrect_password() {
-        return Some(Reason::Password);
+        return Some(Classified::new(Reason::Password));
     }
     // C003：解密后校验不一致 —— 数据损坏
     if error.is_code("C003") {
-        return Some(Reason::CorruptData);
+        return Some(Classified::new(Reason::CorruptData));
     }
 
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = cause {
         if let Some(http) = current.downcast_ref::<reqwest::Error>() {
-            return Some(match http.status().map(|status| status.as_u16()) {
-                Some(401) | Some(403) => Reason::Auth,
-                _ if http.is_timeout() => Reason::Timeout,
-                // 404 也归这里：仓库结构在打开前已经由主进程查过，open 阶段还拿不到
-                // 响应就是这条 rest 通道不通
-                _ => Reason::Unreachable,
+            return Some(match http.status() {
+                Some(status) => classify_http_status(status.as_u16(), http.url()),
+                None if http.is_timeout() => Classified::new(Reason::Timeout),
+                None => Classified::new(Reason::Unreachable),
             });
         }
         if let Some(io) = current.downcast_ref::<std::io::Error>() {
             // StorageFull 还没稳定，只能认 ENOSPC 和文本
             if io.raw_os_error() == Some(28) || io.to_string().contains("No space left on device")
             {
-                return Some(Reason::NoSpace);
+                return Some(Classified::new(Reason::NoSpace));
             }
             return match io.kind() {
-                std::io::ErrorKind::TimedOut => Some(Reason::Timeout),
+                std::io::ErrorKind::TimedOut => Some(Classified::new(Reason::Timeout)),
                 // 仓库里的文件缺失（keys / index / 快照 / pack）：数据不完整
-                std::io::ErrorKind::NotFound => Some(Reason::CorruptData),
+                std::io::ErrorKind::NotFound => Some(Classified::new(Reason::CorruptData)),
                 // 权限错不单独归类：root 进程不会遇到，真出现说明环境异常，交给原文兜底
                 _ => None,
             };
@@ -5311,14 +5835,69 @@ fn classify_error(error: &rustic_core::RusticError) -> Option<Reason> {
     }
 
     // 上游若换了错误包装方式，source 链里取不到类型时按文本兜底，只认特征明显的写法。
-    let text = error.to_string();
-    if text.contains("status server error")
-        || text.contains("status client error")
-        || text.contains("error sending request for url")
-    {
-        return Some(Reason::Unreachable);
+    if text.contains("status server error") || text.contains("error sending request for url") {
+        return Some(Classified::new(Reason::Unreachable));
+    }
+    if text.contains("status client error") {
+        return Some(Classified::new(Reason::RemoteHttp));
     }
     None
+}
+
+/// 从短路错误文本里取回首个失败的分类：
+/// `error sending request for url (cancelled:not_found:data/25/…)`。
+/// 不带标记的 `(cancelled)`（整理取消估算）返回 None，仍按文本兜底成 Unreachable。
+fn cancelled_classification(text: &str) -> Option<Classified> {
+    let start = text.find(CANCELLED_MARKER)? + CANCELLED_MARKER.len();
+    let rest = &text[start..];
+    let end = rest.find(')')?;
+    let body = &rest[..end];
+    // 仓库布局的路径里不会出现 ':'，按第一个冒号切开即可
+    let (wire, path) = match body.split_once(':') {
+        Some((wire, path)) => (wire, Some(path)),
+        None => (body, None),
+    };
+    let reason = Reason::from_wire(wire)?;
+    Some(Classified::with_path(
+        reason,
+        path.filter(|p| !p.is_empty()).map(str::to_string),
+    ))
+}
+
+/// HTTP 状态码 → 原因。5xx 不动，仍归 [Reason::Unreachable]：
+/// rclone serve 只回 `http.StatusText(500)`，拿不到具体原因。
+fn classify_http_status(code: u16, url: Option<&reqwest::Url>) -> Classified {
+    match code {
+        401 | 403 => Classified::new(Reason::Auth),
+        404 => Classified::with_path(Reason::NotFound, url.and_then(object_path)),
+        500..=599 => Classified::new(Reason::Unreachable),
+        400..=499 => Classified::new(Reason::RemoteHttp),
+        _ => Classified::new(Reason::Unreachable),
+    }
+}
+
+/// 从报错 URL 的 path（`/data/<id>`）还原远端仓库布局：
+/// `data/<id>` → `data/<id前两位>/<id>`；其余类型平铺原样。
+/// 前面的 `http://***@127.0.0.1:端口` 一律不要。
+fn object_path(url: &reqwest::Url) -> Option<String> {
+    let path = url.path().trim_start_matches('/');
+    if path == "config" {
+        return Some("config".to_string());
+    }
+    let mut parts = path.splitn(2, '/');
+    let kind = parts.next()?;
+    let id = parts.next()?.trim_end_matches('/');
+    if id.is_empty() {
+        return None;
+    }
+    match kind {
+        "data" => Some(match id.get(..2) {
+            Some(prefix) => format!("data/{prefix}/{id}"),
+            None => format!("data/{id}"),
+        }),
+        "snapshots" | "index" | "keys" => Some(format!("{kind}/{id}")),
+        _ => None,
+    }
 }
 
 /// rustic 的错误全文里可能带 `http://user:pass@host/...` 形式的 rest_url，
@@ -5389,18 +5968,21 @@ fn describe_error(error: &rustic_core::RusticError) -> Failure {
     let full = if cleaned.is_empty() { text } else { cleaned };
     let message = redact_userinfo(&full);
 
+    let classified = classify_error(error);
     Failure {
         message,
-        reason: classify_error(error),
+        reason: classified.as_ref().map(|c| c.reason),
+        path: classified.and_then(|c| c.path),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_repo, clear_active_progress, describe_error, init_repo, progress_slots,
-        read_frame_at, repo_layout, set_active_progress, set_current_stage, set_repo, BackupItem,
-        BackupRequest, BytesProgress, ProgressCtx, Reason,
+        backup_repo, cancelled_error, cancelled_error_marked, classify_http_status,
+        clear_active_progress, describe_error, init_repo, object_path, progress_slots,
+        read_frame_at, repo_layout, set_active_progress, set_current_stage, set_repo,
+        BackupItem, BackupRequest, BytesProgress, Failure, ProgressCtx, Reason, WireError,
     };
     use rustic_core::RusticProgress;
     use std::sync::{Arc, Mutex};
@@ -5424,6 +6006,27 @@ mod tests {
         serde_json::from_str(&text).expect("正文不是合法 JSON")
     }
 
+    /// 私有选项解析后摘掉，值夹到 [1, 8]。
+    #[test]
+    fn upload_parallel_option_is_private_and_clamped() {
+        let parse = |value: Option<&str>| {
+            let mut map = std::collections::BTreeMap::new();
+            if let Some(value) = value {
+                map.insert(super::OPT_UPLOAD_PARALLEL.to_string(), value.to_string());
+            }
+            let n = super::take_upload_parallel(&mut map);
+            assert!(map.is_empty(), "私有选项不能漏给 rustic_backend");
+            n
+        };
+        assert_eq!(parse(None), 1);
+        assert_eq!(parse(Some("4")), 4);
+        assert_eq!(parse(Some(" 6 ")), 6);
+        assert_eq!(parse(Some("0")), 1);
+        assert_eq!(parse(Some("99")), super::MAX_UPLOAD_PARALLEL);
+        assert_eq!(parse(Some("abc")), 1);
+        assert_eq!(parse(Some("-2")), 1);
+    }
+
     /// Backtrace 是 Display 的最后一节，从源头截断，日志和 UI 都不再出现这一段。
     #[test]
     fn describe_error_drops_backtrace_section() {
@@ -5439,6 +6042,109 @@ mod tests {
         assert!(!text.contains("RUST_BACKTRACE"), "{text}");
         // 认不出原因时不能硬猜一个类别：主进程会拿原文兜底，编错了比不编更糟
         assert_eq!(failure.reason, None, "{text}");
+    }
+
+    /// 404 单独归类并带路径；401/403 不变；5xx 不动仍归连不上；其他 4xx 归拒绝请求。
+    #[test]
+    fn classify_http_status_maps_code_and_path() {
+        let url = reqwest::Url::parse("http://user:pass@127.0.0.1:1234/data/foxxxaskdjfasa")
+            .expect("url");
+        let not_found = classify_http_status(404, Some(&url));
+        assert_eq!(not_found.reason, Reason::NotFound);
+        assert_eq!(not_found.path.as_deref(), Some("data/fo/foxxxaskdjfasa"));
+        // 404 停批但不算断连
+        assert!(not_found.reason.aborts_operation());
+        assert!(!not_found.reason.is_transport());
+
+        assert_eq!(classify_http_status(401, Some(&url)).reason, Reason::Auth);
+        assert_eq!(classify_http_status(403, Some(&url)).reason, Reason::Auth);
+        assert_eq!(classify_http_status(500, Some(&url)).reason, Reason::Unreachable);
+        assert_eq!(classify_http_status(503, Some(&url)).reason, Reason::Unreachable);
+        assert_eq!(classify_http_status(400, Some(&url)).reason, Reason::RemoteHttp);
+        assert_eq!(classify_http_status(429, Some(&url)).reason, Reason::RemoteHttp);
+        assert!(classify_http_status(400, Some(&url)).reason.aborts_operation());
+        assert!(!classify_http_status(400, Some(&url)).reason.is_transport());
+        // 没状态码以外的其他状态码不编原因
+        assert_eq!(classify_http_status(302, Some(&url)).reason, Reason::Unreachable);
+    }
+
+    /// cancel 短路错误带着首个失败的分类：并发恢复里 rayon 先抛短路错误时，
+    /// 404 的路径不能退化成「连不上」。
+    #[test]
+    fn cancelled_error_keeps_first_failure_classification() {
+        let not_found = super::Classified::with_path(
+            Reason::NotFound,
+            Some("data/25/25fd1734".to_string()),
+        );
+        let marked = cancelled_error_marked(&not_found);
+        // 实际链路上还会被 "恢复 <id> 失败：" 这类上下文包一层
+        let wrapped = rustic_core::RusticError::new(
+            rustic_core::ErrorKind::Other,
+            format!("恢复 abc 失败：{marked}"),
+        );
+        let failure = describe_error(&wrapped);
+        assert_eq!(failure.reason, Some(Reason::NotFound));
+        assert_eq!(failure.path.as_deref(), Some("data/25/25fd1734"));
+
+        // 无路径的原因（4xx 拒绝请求）也能带回来
+        let rejected = super::Classified::new(Reason::RemoteHttp);
+        let marked = cancelled_error_marked(&rejected);
+        let failure = describe_error(&marked);
+        assert_eq!(failure.reason, Some(Reason::RemoteHttp));
+        assert_eq!(failure.path, None);
+
+        // 普通短路（整理取消估算）没有标记，仍按文本兜底成 Unreachable
+        let plain = cancelled_error();
+        assert_eq!(describe_error(&plain).reason, Some(Reason::Unreachable));
+    }
+
+    /// 路径从 URL 的 path 取，丢掉 scheme/host/端口；data/<id> 按 id 前两位还原分桶。
+    #[test]
+    fn object_path_follows_repo_layout() {
+        let path = |s: &str| object_path(&reqwest::Url::parse(s).expect("url"));
+        assert_eq!(
+            path("http://***@127.0.0.1:1234/data/abcdef").as_deref(),
+            Some("data/ab/abcdef")
+        );
+        assert_eq!(
+            path("http://127.0.0.1:1234/snapshots/abcdef").as_deref(),
+            Some("snapshots/abcdef")
+        );
+        assert_eq!(
+            path("http://127.0.0.1:1234/index/abcdef").as_deref(),
+            Some("index/abcdef")
+        );
+        assert_eq!(
+            path("http://127.0.0.1:1234/keys/abcdef").as_deref(),
+            Some("keys/abcdef")
+        );
+        assert_eq!(path("http://127.0.0.1:1234/config").as_deref(), Some("config"));
+        assert_eq!(path("http://127.0.0.1:1234/data/"), None);
+        assert_eq!(path("http://127.0.0.1:1234/other/abcdef"), None);
+        assert_eq!(path("http://127.0.0.1:1234/"), None);
+    }
+
+    /// 协议透传 path；加前缀上下文后 path 不丢；非 404 不写 path。
+    #[test]
+    fn wire_error_carries_path_and_context_keeps_it() {
+        let failure = Failure {
+            message: "boom".into(),
+            reason: Some(Reason::NotFound),
+            path: Some("data/fo/abc".into()),
+        }
+        .context("备份 data 失败：");
+        let json = serde_json::to_string(&WireError::from(failure)).expect("json");
+        assert!(json.contains("\"reason\":\"not_found\""), "{json}");
+        assert!(json.contains("\"path\":\"data/fo/abc\""), "{json}");
+        assert!(json.contains("备份 data 失败：boom"), "{json}");
+
+        let auth = serde_json::to_string(&WireError::from(Failure {
+            message: "x".into(),
+            reason: Some(Reason::Auth),
+            path: None,
+        }))
+        .expect("json");
+        assert!(!auth.contains("path"), "{auth}");
     }
 
     /// 凭据现在是进程级静态状态，测试必须串行跑，否则会互相覆盖仓库路径。
@@ -5715,7 +6421,8 @@ mod tests {
 
         // 用仓库 API 读回快照，确认两个源目录的内容都进去了
         let backends =
-            super::repository_backends(&repo, &Default::default(), super::Budget::Fast).unwrap();
+            super::repository_backends(&repo, &Default::default(), super::Budget::Fast, None, false, false)
+                .unwrap();
         let mut options = rustic_core::RepositoryOptions::default();
         options.no_cache = true;
         let opened = rustic_core::Repository::new(&options, &backends)
@@ -6345,6 +7052,231 @@ mod tests {
         assert_eq!(value["state"], "running");
     }
 
+    /// 整理仓库的阶段进度：rustic 的计数 / 转圈 / 字节回调只看槽清单白名单，
+    /// 空前缀的阶段靠 `set_title` 补 stage；不在白名单里的前缀（备份内部的计数）不能写进槽。
+    #[test]
+    fn bridge_progress_maps_whitelisted_stages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 整理仓库槽清单的顺序（和 Kotlin `PruneStage` 一致）
+        const PRUNE_STAGES: [&str; 4] = [
+            "reading index...",
+            "reading snapshots...",
+            "repacking...",
+            "rebuilding index...",
+        ];
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        set_current_stage("");
+        set_active_progress(Arc::new(unsafe { ProgressCtx::borrowed(ptr, &PRUNE_STAGES) }));
+
+        // 空前缀 + set_title：rustic 的 to_indexed() 就是这么报读索引的
+        let index = super::BridgeProgress::new(super::ProgressType::Counter, "");
+        index.set_title("reading index...");
+        index.set_length(4);
+        index.inc(1);
+        index.finish();
+
+        // 普通计数：前缀就是 stage
+        let snaps = super::BridgeProgress::new(super::ProgressType::Counter, "reading snapshots...");
+        snaps.set_length(569);
+        snaps.inc(3);
+        snaps.finish();
+
+        // 字节进度：前缀在白名单里就用前缀，不能被 CURRENT_STAGE 抢走
+        set_current_stage("user");
+        let repack = super::BridgeProgress::new(super::ProgressType::Bytes, "repacking...");
+        repack.set_length(1000);
+        repack.inc(250);
+        repack.finish();
+
+        // 转圈阶段只有 announce / finish，没有数值也要占位
+        let rebuild = super::BridgeProgress::new(super::ProgressType::Spinner, "rebuilding index...");
+        rebuild.finish();
+
+        // 不在白名单里的计数（备份内部前缀）：一格都不能写
+        let other = super::BridgeProgress::new(super::ProgressType::Counter, "getting snapshots...");
+        other.set_length(9);
+        other.finish();
+
+        clear_active_progress();
+        set_current_stage("");
+
+        let read = |slot: usize| -> serde_json::Value {
+            let (_, body) = unsafe { progress_slots::read_slot(ptr, slot) }.expect("这一格没写过");
+            serde_json::from_str(&String::from_utf8(body).unwrap()).unwrap()
+        };
+        let value = read(0);
+        assert_eq!(value["stage"], "reading index...", "{value}");
+        assert_eq!(value["total"], 4, "{value}");
+        assert_eq!(value["current"], 1, "总量来自 set_length，已处理量只按 inc 累加：{value}");
+        assert_eq!(value["state"], "running", "{value}");
+        let value = read(1);
+        assert_eq!(value["total"], 569, "{value}");
+        assert_eq!(value["current"], 3, "{value}");
+        let value = read(2);
+        assert_eq!(value["total"], 1000, "{value}");
+        assert_eq!(value["current"], 250, "{value}");
+        let value = read(3);
+        assert_eq!(value["stage"], "rebuilding index...", "{value}");
+        assert_eq!(value["state"], "running", "{value}");
+        for slot in PRUNE_STAGES.len()..progress_slots::SLOT_COUNT {
+            assert!(
+                unsafe { progress_slots::read_slot(ptr, slot) }.is_none(),
+                "不该写到第 {slot} 格"
+            );
+        }
+    }
+
+    /// 端到端：整理仓库时 rustic 的阶段前缀必须真的落进槽里，和 Kotlin `PruneStage` 对得上。
+    /// 改 rustic 版本后哪个前缀变了，这条会先红。
+    #[test]
+    fn prune_reports_stage_progress() {
+        let base =
+            std::env::temp_dir().join(format!("rustic-prune-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let repo_dir = base.join("repo");
+        let src = base.join("src");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello prune").unwrap();
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "user".to_string(),
+                label: "com.example:user".to_string(),
+                tags: vec!["com.example".to_string()],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: None,
+                skip_reason: None,
+                description: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: Vec::new(),
+            batch: None,
+        };
+        backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("backup 应该成功");
+        // 再备一次（内容变了）造出第二个索引文件：只有一个「太小」的索引文件时
+        // rustic 的 filter_index_files 会直接清空计划，走不到 rebuilding index
+        std::fs::write(src.join("a.txt"), b"hello prune again").unwrap();
+        backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("第二次 backup 应该成功");
+
+        // 和 Kotlin `PruneStage.entries` 的顺序 / 字符串完全一致
+        const PRUNE_STAGES: [&str; 10] = [
+            "reading index...",
+            "reading snapshots...",
+            "finding used blobs...",
+            "getting packs from repository...",
+            "removing unindexed packs...",
+            "rebuilding index...",
+            "repacking...",
+            "removing old index files...",
+            "removing old data packs...",
+            "removing old tree packs...",
+        ];
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        set_current_stage("");
+        set_active_progress(Arc::new(unsafe { ProgressCtx::borrowed(ptr, &PRUNE_STAGES) }));
+        let result = super::prune_repo();
+        clear_active_progress();
+        result.expect("prune 应该成功");
+
+        let read = |stage: &str| -> Option<serde_json::Value> {
+            let slot = PRUNE_STAGES
+                .iter()
+                .position(|s| *s == stage)
+                .expect("测试阶段不在清单里");
+            let (_, body) = unsafe { progress_slots::read_slot(ptr, slot) }?;
+            serde_json::from_str(&String::from_utf8(body).unwrap()).ok()
+        };
+
+        // 只造了一个小备份，repack / 删数据包这些分支不会走到；前面这些必须走到
+        for stage in [
+            "reading index...",
+            "reading snapshots...",
+            "finding used blobs...",
+            "getting packs from repository...",
+            "rebuilding index...",
+            "removing old index files...",
+        ] {
+            let value = read(stage).unwrap_or_else(|| panic!("{stage} 没有写进槽"));
+            assert_eq!(value["stage"], stage, "{value}");
+            assert_eq!(value["state"], "running", "{value}");
+        }
+        // 读快照有真实分母（两次备份 = 2 个快照）且读完时已处理量跟上
+        let snaps = read("reading snapshots...").unwrap();
+        assert_eq!(snaps["total"], 2, "{snaps}");
+        assert_eq!(snaps["current"], 2, "{snaps}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 开始整理后，正在跑的估算必须能立刻停下：后端读写发现代数变了就报错。
+    ///
+    /// 按 `prune_estimate()` 的搭法开仓库（独立仓库 + `CancelBackend`）：先确认没取消时
+    /// `prune_plan` 能跑通，再把代数 +1 模拟「点了开始整理」，同一份仓库上的读写必须报取消。
+    #[test]
+    fn prune_cancels_in_flight_estimate() {
+        use std::sync::atomic::Ordering;
+
+        let base = std::env::temp_dir().join(format!(
+            "rustic-estimate-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let src = base.join("src");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello cancel").unwrap();
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "user".to_string(),
+                label: "com.example:user".to_string(),
+                tags: vec!["com.example".to_string()],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: None,
+                skip_reason: None,
+                description: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: Vec::new(),
+            batch: None,
+        };
+        backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("backup 应该成功");
+
+        let generation = super::PRUNE_GENERATION.load(Ordering::SeqCst);
+        let config = super::repo_config().unwrap();
+        let repository = super::open_repo(&config, super::Budget::Bulk, Some(generation)).unwrap();
+
+        repository
+            .prune_plan(&super::prune_options())
+            .expect("未取消时 prune_plan 应该成功");
+
+        // 模拟点「开始整理」：代数 +1
+        super::PRUNE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let error = repository
+            .prune_plan(&super::prune_options())
+            .expect_err("整理开始后估算应该被取消");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "取消错误应带 cancelled 标记：{error}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 锁定 = `delete: never`：加锁后删除被拒、解锁后能删。顺带钉住
     /// 「加锁不改数量、id 必变」—— 谁想省掉这次重写，先看这条。
     #[test]
@@ -6433,5 +7365,31 @@ mod tests {
         assert!(list().is_empty(), "解锁后应该能删掉");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 打开期间触发 `clear()`（`report()` 会清缓存）：不能自锁，也不能写回。
+    #[test]
+    fn repo_slot_clear_during_open_does_not_deadlock_or_cache() {
+        let slot: super::RepoSlot<u32> = super::RepoSlot::new();
+        let opens = std::sync::atomic::AtomicUsize::new(0);
+        let bump = || opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let first = slot
+            .get_or_open_serialized("k".into(), || {
+                bump();
+                slot.clear();
+                Ok(Arc::new(1u32))
+            })
+            .unwrap();
+        assert_eq!(*first, 1);
+
+        let second = slot
+            .get_or_open_serialized("k".into(), || {
+                bump();
+                Ok(Arc::new(2u32))
+            })
+            .unwrap();
+        assert_eq!(*second, 2);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

@@ -23,8 +23,12 @@ sealed interface OperationOutcome {
      */
     data object Success : OperationOutcome
 
-    /** 普通失败：参数错误、仓库报错。调用方显示 [error] 的 message。 */
-    data class Failed(val error: Throwable) : OperationOutcome
+    /**
+     * 普通失败：参数错误、仓库报错。调用方显示 [error] 的 message。
+     * [stopBatch] 为 true 时（404 找不到文件 / 其他 4xx）批量要停掉后续项，
+     * 但它不是断连，不按 [Interrupted] 收尾。
+     */
+    data class Failed(val error: Throwable, val stopBatch: Boolean = false) : OperationOutcome
 
     /** 远程仓库断连：调用方要停掉后续批次并提示重连，而不是当成普通失败。 */
     data class Interrupted(val error: Throwable) : OperationOutcome
@@ -93,7 +97,7 @@ class OperationRunner(private val planner: OperationPlanner) {
                     OperationOutcome.Interrupted(error)
                 } else {
                     onSteps(planner.markFailed(current))
-                    OperationOutcome.Failed(error)
+                    OperationOutcome.Failed(error, stopBatch = BackendErrors.stopsBatch(error))
                 }
             }
         )

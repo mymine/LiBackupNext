@@ -315,7 +315,7 @@ fun BackupBatchScreen(
         val names = allApps.associate { it.packageName to it.name }
         val result = reader.backupOverviewResult(names)
         result.onFailure { t ->
-            if (BackendErrors.isConnectionLost(t)) {
+            if (BackendErrors.stopsBatch(t)) {
                 AppLog.toastOnMain(
                     t.message ?: BackendErrors.REMOTE_INTERRUPTED_MESSAGE,
                     longToast = true
@@ -691,6 +691,8 @@ fun BackupBatchScreen(
                             AppLog.e(progressTitle, "${app.name} 失败", outcome.error)
                             progressError = outcome.error.message ?: "操作失败"
                             progressErrorDetail = BackendErrors.detailOf(outcome.error)
+                            // 404 / 其他 4xx：后面每项也只会同样失败，停批但不算断连
+                            if (outcome.stopBatch) aborted = true
                         }
 
                         is OperationOutcome.Interrupted -> {

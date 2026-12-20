@@ -70,12 +70,33 @@ private object Keys {
     const val REMOTE_PREFIX = "remote:"
 }
 
-/** 默认保留份数：当前这份 + 两次历史。 */
+/** 默认最大备份数：0 表示不限。 */
 const val DEFAULT_RETENTION_LIMIT = 0
 
 internal class SharedRepoPrefs(context: Context) : RepoPrefs {
 
     private val prefs = PrefsFile.of(context)
+
+    init {
+        migrateLegacyRetentionLimit()
+    }
+
+    /** 旧版全局最大备份数落到所有已有仓库记录上，再删旧 key。 */
+    private fun migrateLegacyRetentionLimit() {
+        if (!prefs.contains(Keys.RETENTION_LIMIT)) return
+        val legacy = prefs.getInt(Keys.RETENTION_LIMIT, DEFAULT_RETENTION_LIMIT)
+        val repos = runCatching {
+            prefs.getString(Keys.SAVED_REPOS, "[]").orEmpty()
+                .parseJson<List<SavedRepoDto>>().map { it.toModel() }
+        }.getOrNull() ?: return
+        prefs.edit {
+            putString(
+                Keys.SAVED_REPOS,
+                repos.map { it.copy(retentionLimit = legacy).toDto() }.toJsonText()
+            )
+            remove(Keys.RETENTION_LIMIT)
+        }
+    }
 
     override val location: String
         get() = prefs.getString(Keys.REPO_PATH, "").orEmpty()
@@ -135,24 +156,52 @@ internal class SharedRepoPrefs(context: Context) : RepoPrefs {
     override fun setSavedRepos(repos: List<SavedRepo>) = writeSavedRepos(repos)
 
     override fun addSavedRepo(record: SavedRepo) {
-        writeSavedRepos(savedRepos.filter { it.location != record.location } + record)
+        writeSavedRepos(savedRepos.upsertRepo(record))
     }
 
     override fun replaceSavedRepo(oldLocation: String, record: SavedRepo) {
-        writeSavedRepos(
-            savedRepos.filter {
-                it.location != oldLocation && it.location != record.location
-            } + record
-        )
+        writeSavedRepos(savedRepos.upsertRepo(record, oldLocation))
     }
 
     override fun removeSavedRepo(location: String) {
         writeSavedRepos(savedRepos.filter { it.location != location })
     }
 
+    override fun setRetentionLimit(location: String, limit: Int) {
+        val next = limit.coerceAtLeast(0)
+        val list = savedRepos
+        if (list.none { it.location == location && it.retentionLimit != next }) return
+        writeSavedRepos(list.map {
+            if (it.location == location) it.copy(retentionLimit = next) else it
+        })
+    }
+
     private fun writeSavedRepos(list: List<SavedRepo>) {
         prefs.edit {
             putString(Keys.SAVED_REPOS, list.map { it.toDto() }.toJsonText())
+        }
+    }
+}
+
+/**
+ * 仓库清单的唯一写入口：原位替换，新仓库追加到末尾。
+ *
+ * @param oldLocation 编辑前的旧位置：记录放回它原来的位置；不传（新增）或旧位置已不在
+ *   清单里时，按 [record.location] 原位替换，都没有才追加。
+ */
+internal fun List<SavedRepo>.upsertRepo(
+    record: SavedRepo,
+    oldLocation: String? = null
+): List<SavedRepo> {
+    // 锚点：优先旧位置，旧位置不在清单里（新增 / 兜底）就按新位置
+    val anchor = oldLocation?.takeIf { old -> any { it.location == old } } ?: record.location
+    if (none { it.location == anchor }) return this + record
+    return mapNotNull { item ->
+        when (item.location) {
+            anchor -> record
+            // 与别的记录同位置（B 改成 A 的目录）：删掉重复项，结果占锚点的位置
+            record.location -> null
+            else -> item
         }
     }
 }
@@ -215,10 +264,6 @@ internal class SharedBackupPrefs(context: Context) : BackupPrefs {
     override var restoreSsaid: Boolean
         get() = prefs.getBoolean(Keys.RESTORE_SSAID, false)
         set(value) = prefs.edit { putBoolean(Keys.RESTORE_SSAID, value) }
-
-    override var retentionLimit: Int
-        get() = prefs.getInt(Keys.RETENTION_LIMIT, DEFAULT_RETENTION_LIMIT)
-        set(value) = prefs.edit { putInt(Keys.RETENTION_LIMIT, value) }
 
     override var fetchIconFromRepo: Boolean
         get() = prefs.getBoolean(Keys.FETCH_ICON_FROM_REPO, false)

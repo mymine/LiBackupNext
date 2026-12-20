@@ -6,6 +6,7 @@ import android.os.SharedMemory
 import android.os.SharedMemoryHidden
 import android.util.Log
 import com.cc.libackupnext.data.MediaPath
+import com.cc.libackupnext.data.PruneStage
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.json.BackupOptions
 import com.cc.libackupnext.data.json.ExportSnapshotRequest
@@ -192,9 +193,16 @@ object RusticServer {
          * 安装进度区，返回「收尾时调一次」的清理动作。
          *
          * 这里只把 fd 递给 Rust，不映射：映射和撤销都归 Rust，不能交给 GC
-         * （见 [nativeSetProgress]）。安装失败只记日志，备份照跑。
+         * （见 [nativeSetProgress]）。安装失败只记日志，操作照跑。
+         *
+         * @param stages 槽清单（逗号分隔、顺序即格号）：备份 / 恢复用快照类型
+         *   （[progressStages]），整理仓库用 [PruneStage.stages]
          */
-        private fun installProgress(progress: SharedMemory?, op: String?): (() -> Unit)? {
+        private fun installProgress(
+            progress: SharedMemory?,
+            op: String?,
+            stages: String = progressStages
+        ): (() -> Unit)? {
             if (progress == null) return null
             val installed = runCatching {
                 // fd 只借给 Rust 的 mmap 用，不 dup、不 close。mmap 后内核自持文件引用，
@@ -202,7 +210,7 @@ object RusticServer {
                 nativeSetProgress(
                     Refine.unsafeCast<SharedMemoryHidden>(progress).fd,
                     progress.size,
-                    progressStages
+                    stages
                 )
             }.getOrDefault(-1)
             if (installed != 0) {
@@ -310,8 +318,16 @@ object RusticServer {
         override fun setSnapshotLock(request: String): String =
             runSimple(request, ::nativeSetSnapshotLock, "锁定失败")
 
-        override fun prune(request: String): String =
-            runSimple(request, ::nativePrune, "回收空间失败")
+        override fun prune(request: String, progress: SharedMemory?): String {
+            nativeError?.let { return it }
+            // 整理仓库的进度阶段是 rustic 自己的阶段前缀，槽清单换一份
+            val release = installProgress(progress, null, PruneStage.stages)
+            return try {
+                runSimple(request, ::nativePrune, "回收空间失败")
+            } finally {
+                release?.invoke()
+            }
+        }
 
         override fun pruneEstimate(request: String): String =
             runQuery(request, ::nativePruneEstimate, "估算可回收空间失败")

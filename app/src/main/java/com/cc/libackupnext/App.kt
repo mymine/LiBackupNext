@@ -3,6 +3,7 @@ package com.cc.libackupnext
 import android.app.Application
 import com.cc.libackupnext.service.di.AppContainer
 import com.cc.libackupnext.service.display.DefaultScreenOnSetting
+import com.cc.libackupnext.service.root.RootManager
 import com.cc.libackupnext.ui.theme.ThemeSettings
 import com.cc.libackupnext.util.AppLog
 
@@ -24,6 +25,8 @@ class App: Application() {
     override fun onCreate() {
         super.onCreate()
         application = this
+        // 须早于任何 Shell 调用：libsu 主 shell 单例懒创建，先到先得。
+        RootManager.installDefaultBuilder()
         // 越早装越好：主进程和 :root 进程都会走这里，两边都要能落盘。
         // 配置读取口只有主进程有（:root 不实例化 Application，走的是各 Service 的 install）
         AppLog.install(

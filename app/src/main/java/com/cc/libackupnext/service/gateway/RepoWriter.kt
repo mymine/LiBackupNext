@@ -84,9 +84,10 @@ interface RepoWriter {
     /**
      * 整理仓库：先回收孤儿图标，再 prune 释放已删快照占用的空间。
      *
+     * @param onProgress 进度回调，阶段见 [com.cc.libackupnext.data.PruneStage]
      * @return 清掉的孤儿图标数量
      */
-    suspend fun prune(): Result<Int>
+    suspend fun prune(onProgress: (BackupProgress) -> Unit = {}): Result<Int>
 
     /** 只算不删：估算整理仓库能回收多少字节。 */
     suspend fun estimatePrune(): Result<Long>

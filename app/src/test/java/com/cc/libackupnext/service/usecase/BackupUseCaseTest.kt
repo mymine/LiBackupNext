@@ -8,10 +8,12 @@ import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.data.BackupRequest
 import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.RepoOverview
+import com.cc.libackupnext.data.SavedRepo
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.SnapshotOverride
 import com.cc.libackupnext.data.UserAccount
 import com.cc.libackupnext.data.prefs.BackupPrefs
+import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoReader
 import com.cc.libackupnext.service.gateway.DeletionResult
@@ -42,7 +44,6 @@ class BackupUseCaseTest {
     // ==================== 假实现 ====================
 
     private class FakePrefs(
-        override var retentionLimit: Int = 0,
         override var backupSelf: Boolean = false,
     ) : BackupPrefs {
         override var keepScreenOn: Boolean = false
@@ -62,6 +63,21 @@ class BackupUseCaseTest {
         override fun removePausedApp(key: String) { paused -= key }
         override fun pausedApps(): Set<String> = paused.toSet()
         override fun clearPausedApps() { paused.clear() }
+    }
+
+    /**
+     * 只关心当前仓库的上限：默认当前仓库叫 `/repo/a`，
+     * 测试可以再塞别的仓库进 [savedRepos] 验证「只看当前仓库」。
+     */
+    private class FakeRepoDisplay(
+        override val location: String = "/repo/a",
+        limit: Int = 0,
+        extra: List<SavedRepo> = emptyList()
+    ) : RepoDisplay {
+        override val savedRepos: List<SavedRepo> =
+            listOf(SavedRepo(id = location, name = "当前", location = location, password = "pw", retentionLimit = limit)) + extra
+        override val currentAddress: String get() = location
+        override val redactedLocation: String get() = location
     }
 
     /** 只关心暂停 / 恢复；其余设备操作在备份编排里用不到。 */
@@ -145,16 +161,19 @@ class BackupUseCaseTest {
             description: String?
         ): Result<Unit> = TODO()
 
-        override suspend fun prune(): Result<Int> = TODO()
+        override suspend fun prune(onProgress: (BackupProgress) -> Unit): Result<Int> = TODO()
 
         override suspend fun estimatePrune(): Result<Long> = TODO()
     }
 
     private class FakeReader : RepoReader {
         var snapshotsResult: Result<List<BackupSnapshot>> = Result.success(emptyList())
+        var listCalls = 0
 
-        override suspend fun listSnapshots(packageName: String?): Result<List<BackupSnapshot>> =
-            snapshotsResult
+        override suspend fun listSnapshots(packageName: String?): Result<List<BackupSnapshot>> {
+            listCalls++
+            return snapshotsResult
+        }
 
         override suspend fun repoOverview(): Result<List<RepoOverview>> = TODO()
         override suspend fun loadEntries(
@@ -198,7 +217,8 @@ class BackupUseCaseTest {
         writer: FakeWriter = FakeWriter(),
         prefs: FakePrefs = FakePrefs(),
         control: FakeDevice = FakeDevice(),
-    ) = DefaultBackupUseCase(reader, writer, prefs, control)
+        repos: FakeRepoDisplay = FakeRepoDisplay(),
+    ) = DefaultBackupUseCase(reader, writer, prefs, control, repos)
 
     // ==================== 用例 ====================
 
@@ -258,13 +278,13 @@ class BackupUseCaseTest {
     @Test
     fun `清理失败不影响备份结果`() = runBlocking {
         // 保留数开启，但查快照失败 —— 清理是收尾，不能把备份判成失败
-        val prefs = FakePrefs(retentionLimit = 1)
+        val repos = FakeRepoDisplay(limit = 1)
         val reader = FakeReader().apply {
             snapshotsResult = Result.failure(IllegalStateException("查快照失败"))
         }
         val writer = FakeWriter()
 
-        val result = useCase(reader = reader, writer = writer, prefs = prefs)
+        val result = useCase(reader = reader, writer = writer, repos = repos)
             .backup(app(), setOf(BackupGroup.APK), knownBackupCount = 5)
 
         assertTrue("清理失败不该回滚备份", result.isSuccess)
@@ -273,16 +293,82 @@ class BackupUseCaseTest {
 
     @Test
     fun `没到保留上限时跳过清理，不查仓库`() = runBlocking {
-        val prefs = FakePrefs(retentionLimit = 5)
+        val repos = FakeRepoDisplay(limit = 5)
         val reader = FakeReader()
         val writer = FakeWriter()
 
         // 已知 2 行，加这次是 3，没到 5
-        val result = useCase(reader = reader, writer = writer, prefs = prefs)
+        val result = useCase(reader = reader, writer = writer, repos = repos)
             .backup(app(), setOf(BackupGroup.APK), knownBackupCount = 2)
 
         assertTrue(result.isSuccess)
         assertEquals("不该删任何东西", emptyList<String>(), writer.deletedIds)
+        assertEquals("没到上限不该查仓库", 0, reader.listCalls)
+    }
+
+    @Test
+    fun `当前仓库上限为 0 时不清理，别的仓库有上限也不影响`() = runBlocking {
+        // 另一个仓库设了 1，但当前仓库是不限 —— 必须按当前仓库的 0 走
+        val repos = FakeRepoDisplay(
+            location = "/repo/a",
+            limit = 0,
+            extra = listOf(
+                SavedRepo(id = "/repo/b", name = "B", location = "/repo/b", password = "pw", retentionLimit = 1)
+            )
+        )
+        val reader = FakeReader()
+        val writer = FakeWriter()
+
+        val result = useCase(reader = reader, writer = writer, repos = repos)
+            .backup(app(), setOf(BackupGroup.APK), knownBackupCount = 5)
+
+        assertTrue(result.isSuccess)
+        assertEquals("不限不该删任何东西", emptyList<String>(), writer.deletedIds)
+        assertEquals("不限不该查仓库", 0, reader.listCalls)
+    }
+
+    @Test
+    fun `当前仓库不在清单里时按不限处理，不删数据`() = runBlocking {
+        // 比如导入配置后当前仓库不在新清单里：宁可不清，也不能误删
+        val repos = FakeRepoDisplay(
+            location = "/repo/current",
+            limit = 0,
+            extra = listOf(
+                SavedRepo(id = "/repo/other", name = "别的", location = "/repo/other", password = "pw", retentionLimit = 1)
+            )
+        )
+        val reader = FakeReader()
+        val writer = FakeWriter()
+
+        val result = useCase(reader = reader, writer = writer, repos = repos)
+            .backup(app(), setOf(BackupGroup.APK), knownBackupCount = 5)
+
+        assertTrue(result.isSuccess)
+        assertEquals(emptyList<String>(), writer.deletedIds)
+        assertEquals(0, reader.listCalls)
+    }
+
+    @Test
+    fun `当前仓库的上限生效，删掉被替代的旧备份`() = runBlocking {
+        // 5 行同内容备份，上限 2：最旧的 3 行被更新行整行覆盖，应被清理
+        val snapshots = (1L..5L).map { stamp ->
+            BackupSnapshot(
+                id = "apk@$stamp",
+                label = "com.test:apk",
+                tags = "测试|1.0.0|0|$stamp",
+                time = stamp
+            )
+        }
+        val repos = FakeRepoDisplay(limit = 2)
+        val reader = FakeReader().apply { snapshotsResult = Result.success(snapshots) }
+        val writer = FakeWriter()
+
+        val result = useCase(reader = reader, writer = writer, repos = repos)
+            .backup(app(), setOf(BackupGroup.APK), knownBackupCount = 5)
+
+        assertTrue(result.isSuccess)
+        assertEquals(3, result.getOrNull())
+        assertEquals(listOf("apk@1", "apk@2", "apk@3"), writer.deletedIds)
     }
 
     @Test
